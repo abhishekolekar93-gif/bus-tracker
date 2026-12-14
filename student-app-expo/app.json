@@ -1,0 +1,13 @@
+{
+  "expo": {
+    "name": "student-app-expo",
+    "slug": "student-app-expo",
+    "scheme": "campusbusstudent",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true
+    }
+  }
+}

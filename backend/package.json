@@ -1,0 +1,27 @@
+{
+  "name": "college-bus-tracker-backend",
+  "version": "1.0.0",
+  "description": "Backend REST API for College Bus Live Location Tracking System",
+  "main": "src/index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "nodemon src/index.js",
+    "create-admin": "node scripts/create-admin.js",
+    "diagnose": "node scripts/diagnose-db.js"
+  },
+  "keywords": ["college-bus", "tracking", "express", "supabase", "gps"],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@supabase/supabase-js": "^2.49.1",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "morgan": "^1.10.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.9",
+    "ws": "^8.16.0"
+  }
+}
