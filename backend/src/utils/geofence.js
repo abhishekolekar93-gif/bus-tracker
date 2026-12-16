@@ -1,5 +1,13 @@
 const EARTH_RADIUS_KM = 6371;
 
+export const OPERATING_AREA_CENTER = {
+  name: 'Chikodi, Karnataka',
+  lat: 16.4307,
+  lng: 74.5817,
+};
+export const OPERATING_AREA_RADIUS_KM = parseFloat(process.env.OPERATING_AREA_RADIUS_KM || '60');
+export const DEFAULT_STOP_GEOFENCE_METERS = 150;
+
 function toRad(deg) {
   return (deg * Math.PI) / 180;
 }
@@ -17,6 +25,70 @@ export function haversineKm(lat1, lng1, lat2, lng2) {
       Math.sin(dLng / 2) *
       Math.sin(dLng / 2);
   return 2 * EARTH_RADIUS_KM * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+/**
+ * Haversine distance in meters between two coordinates.
+ */
+export function haversineMeters(lat1, lng1, lat2, lng2) {
+  return haversineKm(lat1, lng1, lat2, lng2) * 1000;
+}
+
+/**
+ * Distance in km from Chikodi, Karnataka reference point.
+ */
+export function distanceFromChikodiKm(lat, lng) {
+  return haversineKm(OPERATING_AREA_CENTER.lat, OPERATING_AREA_CENTER.lng, lat, lng);
+}
+
+/**
+ * Evaluates bus arrival/departure status against each stop's individual geofence radius (default 150 m).
+ */
+export function evaluateStopGeofences(lat, lng, orderedStops = []) {
+  if (!orderedStops || orderedStops.length === 0) {
+    return {
+      arrived_stop: null,
+      nearest_stop: null,
+      stops_status: [],
+    };
+  }
+
+  let nearestStop = null;
+  let arrivedStop = null;
+  const stopsStatus = [];
+
+  for (const stop of orderedStops) {
+    const sLat = Number(stop.latitude);
+    const sLng = Number(stop.longitude);
+    const radiusMeters = Number(stop.geofence_radius_meters || DEFAULT_STOP_GEOFENCE_METERS);
+    const distanceMeters = Math.round(haversineMeters(lat, lng, sLat, sLng));
+    const inside = distanceMeters <= radiusMeters;
+
+    const entry = {
+      stop_id: stop.id,
+      stop_name: stop.stop_name,
+      stop_order: stop.stop_order,
+      distance_meters: distanceMeters,
+      geofence_radius_meters: radiusMeters,
+      inside_stop_geofence: inside,
+      status: inside ? 'arrived' : 'away',
+    };
+
+    stopsStatus.push(entry);
+
+    if (!nearestStop || distanceMeters < nearestStop.distance_meters) {
+      nearestStop = entry;
+    }
+    if (inside && (!arrivedStop || distanceMeters < arrivedStop.distance_meters)) {
+      arrivedStop = entry;
+    }
+  }
+
+  return {
+    arrived_stop: arrivedStop,
+    nearest_stop: nearestStop,
+    stops_status: stopsStatus,
+  };
 }
 
 /**

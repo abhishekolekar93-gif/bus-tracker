@@ -71,9 +71,24 @@ export default function CampusMap({
       setReady(true);
 
       // Ensure Leaflet recalculates size when rendered inside modals or flex layouts.
+      if (typeof requestAnimationFrame !== 'undefined') {
+        requestAnimationFrame(() => map.invalidateSize());
+      }
       setTimeout(() => {
         map.invalidateSize();
       }, 150);
+      setTimeout(() => {
+        map.invalidateSize();
+      }, 350);
+
+      let resizeObserver = null;
+      if (typeof ResizeObserver !== 'undefined' && containerRef.current) {
+        resizeObserver = new ResizeObserver(() => {
+          map.invalidateSize();
+        });
+        resizeObserver.observe(containerRef.current);
+      }
+      map._campusResizeObserver = resizeObserver;
     }
 
     initMap();
@@ -81,6 +96,7 @@ export default function CampusMap({
     return () => {
       cancelled = true;
       if (mapRef.current) {
+        mapRef.current._campusResizeObserver?.disconnect();
         mapRef.current.remove();
         mapRef.current = null;
       }
@@ -117,6 +133,7 @@ export default function CampusMap({
   useEffect(() => {
     const map = mapRef.current;
     if (!ready || !map || !center) return;
+    map.invalidateSize();
     map.setView(center, zoom, { animate: true });
   }, [ready, focusKey]);
 
@@ -302,9 +319,15 @@ export default function CampusMap({
     <div
       ref={containerRef}
       style={{
+        position: 'relative',
         width: '100%',
-        height,
+        maxWidth: '100%',
+        height: typeof height === 'number' ? `${height}px` : height,
         minHeight: typeof height === 'number' ? `${height}px` : undefined,
+        overflow: 'hidden',
+        boxSizing: 'border-box',
+        isolation: 'isolate',
+        zIndex: 1,
         cursor: onPickLocation ? 'crosshair' : 'grab',
       }}
     />

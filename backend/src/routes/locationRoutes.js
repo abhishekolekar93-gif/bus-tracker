@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { authenticateUser, requireRole } from '../middlewares/auth.js';
 import { supabaseAdmin } from '../config/supabase.js';
-import { distanceFromRouteKm } from '../utils/geofence.js';
+import { distanceFromRouteKm, evaluateStopGeofences } from '../utils/geofence.js';
 
 const router = Router();
 const GEOFENCE_RADIUS_KM = parseFloat(process.env.GEOFENCE_RADIUS_KM || '60.0');
@@ -69,11 +69,12 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
     // 3. Fetch ordered stops for the effective route to evaluate geofence
     const { data: stops } = await supabaseAdmin
       .from('bus_stops')
-      .select('latitude, longitude, stop_order')
+      .select('id, stop_name, latitude, longitude, stop_order, geofence_radius_meters')
       .eq('route_id', effectiveRouteId)
       .order('stop_order', { ascending: true });
 
     const distanceKm = distanceFromRouteKm(lat, lng, stops || []);
+    const stopGeofence = evaluateStopGeofences(lat, lng, stops || []);
     const hasStops = (stops || []).length > 0;
     const isInsideGeofence = !hasStops || distanceKm <= GEOFENCE_RADIUS_KM;
 
@@ -135,6 +136,7 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
       distance_km: Number(distanceKm.toFixed(2)),
       max_radius_km: GEOFENCE_RADIUS_KM,
       route_id: effectiveRouteId,
+      stop_geofence: stopGeofence,
       message: 'Location updated successfully.',
       data: {
         bus_id,

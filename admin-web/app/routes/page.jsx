@@ -22,6 +22,67 @@ import {
 
 const CampusMap = dynamic(() => import('../../components/CampusMap'), { ssr: false });
 
+// Bus Operating Area: ~60 km radius around Chikodi, Karnataka
+const OPERATING_AREA_CENTER = {
+  name: 'Chikodi, Karnataka',
+  lat: 16.4307,
+  lng: 74.5817,
+};
+const OPERATING_AREA_RADIUS_KM = 60;
+const DEFAULT_STOP_GEOFENCE_METERS = 150;
+
+function toRad(deg) {
+  return (deg * Math.PI) / 180;
+}
+
+function haversineKm(lat1, lng1, lat2, lng2) {
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) *
+      Math.cos(toRad(lat2)) *
+      Math.sin(dLng / 2) *
+      Math.sin(dLng / 2);
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function getDistanceFromChikodiKm(lat, lng) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  return Number(
+    haversineKm(OPERATING_AREA_CENTER.lat, OPERATING_AREA_CENTER.lng, lat, lng).toFixed(2)
+  );
+}
+
+function formatOperatingAreaNote(lat, lng) {
+  const dist = getDistanceFromChikodiKm(lat, lng);
+  if (dist === null) return '';
+  if (dist <= OPERATING_AREA_RADIUS_KM) {
+    return `${dist} km from Chikodi (within ${OPERATING_AREA_RADIUS_KM} km operating area)`;
+  }
+  return `Warning: ${dist} km from Chikodi (outside ${OPERATING_AREA_RADIUS_KM} km operating area — you can still use this stop)`;
+}
+
+function parseCoordsOrGoogleUrl(input) {
+  const text = String(input || '').trim();
+  // Match raw "lat, lng"
+  const rawMatch = text.match(/^(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)$/);
+  if (rawMatch) {
+    return { lat: parseFloat(rawMatch[1]), lng: parseFloat(rawMatch[2]) };
+  }
+  // Match Google Maps URLs: @lat,lng or !3dlat!4dlng or ?q=lat,lng
+  const gmaps3d = text.match(/!3d(-?\d{1,2}\.\d+)!4d(-?\d{1,3}\.\d+)/);
+  if (gmaps3d) {
+    return { lat: parseFloat(gmaps3d[1]), lng: parseFloat(gmaps3d[2]) };
+  }
+  const gmapsAt = text.match(/[@?q=](-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)/);
+  if (gmapsAt) {
+    return { lat: parseFloat(gmapsAt[1]), lng: parseFloat(gmapsAt[2]) };
+  }
+  return null;
+}
+
 export default function RoutesPage() {
   const [routes, setRoutes] = useState([]);
   const [buses, setBuses] = useState([]);
@@ -52,6 +113,7 @@ export default function RoutesPage() {
     longitude: '',
     stop_order: 1,
     estimated_arrival_minutes: 0,
+    geofence_radius_meters: DEFAULT_STOP_GEOFENCE_METERS,
   });
   const [placeQuery, setPlaceQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
@@ -149,6 +211,7 @@ export default function RoutesPage() {
       longitude: '',
       stop_order: nextOrder,
       estimated_arrival_minutes: nextOrder * 10,
+      geofence_radius_meters: DEFAULT_STOP_GEOFENCE_METERS,
     });
     setPickerFeedback('');
     setPlaceQuery('');
@@ -168,6 +231,7 @@ export default function RoutesPage() {
       longitude: String(lng),
       stop_order: stop.stop_order || 1,
       estimated_arrival_minutes: stop.estimated_arrival_minutes ?? 0,
+      geofence_radius_meters: stop.geofence_radius_meters ?? DEFAULT_STOP_GEOFENCE_METERS,
     });
     setPickerFeedback('Click the map or search above to update coordinates.');
     setPlaceQuery('');
@@ -206,63 +270,49 @@ export default function RoutesPage() {
     const raw = placeQuery.trim();
     if (!raw) return;
 
-    const lower = raw.toLowerCase();
-    const candidates = [raw];
-
-    if (lower.includes('bus terminal') || lower.includes('bus stop')) {
-      candidates.push(raw.replace(/bus\s*(terminal|stop)/gi, 'bus stand'));
-    }
-    if (lower.includes('rayabag')) {
-      candidates.push(raw.replace(/rayabag/gi, 'Raibag') + ', Karnataka');
-    }
-    if (lower.includes('klecet')) {
-      candidates.push('KLE College of Engineering and Technology, Chikodi');
-    }
-    if (lower.includes('bk college') || lower.includes('b.k')) {
-      candidates.push('B.K. College, Chikodi, Karnataka');
-    }
-    if (!lower.includes('karnataka') && !lower.includes('belagavi')) {
-      candidates.push(`${raw}, Belagavi, Karnataka`);
-      candidates.push(`${raw}, Karnataka`);
-    }
-
-    const firstWord = raw.split(/\s+/)[0];
-    if (firstWord && firstWord.length >= 3 && firstWord.toLowerCase() !== lower) {
-      const normalizedTown = firstWord.toLowerCase() === 'rayabag' ? 'Raibag' : firstWord;
-      candidates.push(`${normalizedTown}, Belagavi, Karnataka`);
+    // 1. Direct coordinates or Google Maps URL support
+    const directCoords = parseCoordsOrGoogleUrl(raw);
+    if (directCoords) {
+      const lat = Number(directCoords.lat.toFixed(6));
+      const lng = Number(directCoords.lng.toFixed(6));
+      setStopFormData((prev) => ({ ...prev, latitude: String(lat), longitude: String(lng) }));
+      setPickerCenter([lat, lng]);
+      setPickerFocusKey((k) => k + 1);
+      setSearchResults([]);
+      setPickerFeedback(`Pinned (${lat}, ${lng}) — ${formatOperatingAreaNote(lat, lng)}`);
+      return;
     }
 
     try {
       setSearchingPlace(true);
       setSearchResults([]);
-      setPickerFeedback('Searching OpenStreetMap...');
+      setPickerFeedback(`Searching within ${OPERATING_AREA_RADIUS_KM} km of Chikodi...`);
 
-      let results = [];
-      for (const query of candidates) {
-        const res = await fetch(
-          `https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=in&viewbox=73.5,17.5,76.0,15.0&q=${encodeURIComponent(query)}`
-        );
-        const data = await res.json();
-        if (data?.length > 0) {
-          results = data;
-          break;
-        }
-      }
+      const res = await api.get('/routes/places/search', { params: { q: raw } });
+      const results = res.data?.data || [];
 
       if (results.length > 0) {
         setSearchResults(results);
         const first = results[0];
         const lat = Number(parseFloat(first.lat).toFixed(6));
-        const lng = Number(parseFloat(first.lon).toFixed(6));
+        const lng = Number(parseFloat(first.lng).toFixed(6));
         setStopFormData((prev) => ({ ...prev, latitude: String(lat), longitude: String(lng) }));
         setPickerCenter([lat, lng]);
         setPickerFocusKey((k) => k + 1);
-        setPickerFeedback(`Centered on: ${first.display_name.split(',').slice(0, 3).join(', ')}.`);
+        const areaNote = formatOperatingAreaNote(lat, lng);
+        setPickerFeedback(
+          `Centered on: ${(first.display_name || first.name || raw).split(',').slice(0, 3).join(', ')} — ${areaNote}`
+        );
       } else {
-        setPickerFeedback('Location not found. Try town name (e.g. "Chikodi") or click on the map.');
+        setPickerFeedback(
+          'Exact place not found. Try a town/landmark name, paste a Google Maps link or "lat, lng", or click the map.'
+        );
       }
-    } catch {
-      setPickerFeedback('Search unavailable. Click directly on the map or enter coordinates.');
+    } catch (err) {
+      setPickerFeedback(
+        err.response?.data?.message ||
+          'Search unavailable. Paste a Google Maps link / coordinates or click directly on the map.'
+      );
     } finally {
       setSearchingPlace(false);
     }
@@ -748,7 +798,7 @@ export default function RoutesPage() {
                     type="text"
                     className="form-control"
                     style={{ flex: 1, minWidth: '180px' }}
-                    placeholder="Search town / landmark..."
+                    placeholder="Search place, or paste Google Maps link / lat, lng..."
                     value={placeQuery}
                     onChange={(e) => setPlaceQuery(e.target.value)}
                     onKeyDown={(e) => {
@@ -778,7 +828,7 @@ export default function RoutesPage() {
                   </button>
                 </div>
 
-                {searchResults.length > 1 && (
+                {searchResults.length > 0 && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', marginBottom: '0.5rem', maxHeight: '110px', overflowY: 'auto' }}>
                     {searchResults.map((item) => (
                       <button
@@ -786,11 +836,13 @@ export default function RoutesPage() {
                         type="button"
                         onClick={() => {
                           const lat = Number(parseFloat(item.lat).toFixed(6));
-                          const lng = Number(parseFloat(item.lon).toFixed(6));
+                          const lng = Number(parseFloat(item.lng ?? item.lon).toFixed(6));
                           setStopFormData((prev) => ({ ...prev, latitude: String(lat), longitude: String(lng) }));
                           setPickerCenter([lat, lng]);
                           setPickerFocusKey((k) => k + 1);
-                          setPickerFeedback(`Selected: ${item.display_name.split(',').slice(0, 3).join(', ')}`);
+                          setPickerFeedback(
+                            `Selected: ${(item.display_name || item.name).split(',').slice(0, 3).join(', ')} — ${formatOperatingAreaNote(lat, lng)}`
+                          );
                         }}
                         style={{
                           textAlign: 'left',
@@ -803,7 +855,20 @@ export default function RoutesPage() {
                           cursor: 'pointer',
                         }}
                       >
-                        {item.display_name.split(',').slice(0, 4).join(', ')}
+                        <span>
+                          {(item.display_name || item.name).split(',').slice(0, 4).join(', ')}
+                        </span>
+                        {item.distance_from_chikodi_km !== undefined && (
+                          <span
+                            style={{
+                              marginLeft: '0.45rem',
+                              fontWeight: 600,
+                              color: item.within_operating_area ? '#22C55E' : '#F59E0B',
+                            }}
+                          >
+                            ({item.distance_from_chikodi_km} km{item.within_operating_area ? '' : ' • outside 60 km'})
+                          </span>
+                        )}
                       </button>
                     ))}
                   </div>
@@ -815,7 +880,20 @@ export default function RoutesPage() {
                   </div>
                 )}
 
-                <div style={{ height: '210px', borderRadius: '10px', overflow: 'hidden', border: '1px solid var(--border-color)' }}>
+                <div
+                  style={{
+                    position: 'relative',
+                    width: '100%',
+                    maxWidth: '100%',
+                    height: '210px',
+                    borderRadius: '10px',
+                    overflow: 'hidden',
+                    boxSizing: 'border-box',
+                    isolation: 'isolate',
+                    zIndex: 1,
+                    border: '1px solid var(--border-color)',
+                  }}
+                >
                   <CampusMap
                     stops={selectedRoute?.bus_stops || []}
                     pickerPosition={
@@ -825,7 +903,7 @@ export default function RoutesPage() {
                     }
                     onPickLocation={({ lat, lng }) => {
                       setStopFormData((prev) => ({ ...prev, latitude: String(lat), longitude: String(lng) }));
-                      setPickerFeedback(`Selected coordinates: ${lat}, ${lng}`);
+                      setPickerFeedback(`Selected (${lat}, ${lng}) — ${formatOperatingAreaNote(lat, lng)}`);
                     }}
                     center={pickerCenter}
                     zoom={15}
@@ -860,7 +938,7 @@ export default function RoutesPage() {
                 </div>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '1rem' }}>
                 <div className="form-group">
                   <label className="form-label">Stop Sequence Order</label>
                   <input
@@ -881,6 +959,23 @@ export default function RoutesPage() {
                     className="form-control"
                     value={stopFormData.estimated_arrival_minutes}
                     onChange={(e) => setStopFormData({ ...stopFormData, estimated_arrival_minutes: parseInt(e.target.value, 10) || 0 })}
+                  />
+                </div>
+                <div className="form-group">
+                  <label className="form-label">Stop Geofence (m)</label>
+                  <input
+                    type="number"
+                    min="20"
+                    max="5000"
+                    required
+                    className="form-control"
+                    value={stopFormData.geofence_radius_meters}
+                    onChange={(e) =>
+                      setStopFormData({
+                        ...stopFormData,
+                        geofence_radius_meters: parseInt(e.target.value, 10) || DEFAULT_STOP_GEOFENCE_METERS,
+                      })
+                    }
                   />
                 </div>
               </div>

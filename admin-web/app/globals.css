@@ -416,7 +416,9 @@ tbody tr:hover td {
   width: 100%;
   max-width: 540px;
   max-height: 90vh;
+  overflow-x: hidden;
   overflow-y: auto;
+  box-sizing: border-box;
   box-shadow: 0 20px 48px rgba(0, 0, 0, 0.5);
   border: 1px solid var(--border-color);
 }
@@ -431,6 +433,8 @@ tbody tr:hover td {
 
 .modal-body {
   padding: 1.5rem;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .modal-footer {
@@ -472,6 +476,13 @@ tbody tr:hover td {
 .leaflet-container {
   background-color: #0B1220;
   font-family: inherit;
+  width: 100% !important;
+  max-width: 100% !important;
+  position: relative !important;
+  overflow: hidden !important;
+  box-sizing: border-box;
+  isolation: isolate;
+  z-index: 1;
 }
 
 .leaflet-popup-content-wrapper,
