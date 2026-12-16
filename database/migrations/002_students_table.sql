@@ -81,3 +81,7 @@ DROP POLICY IF EXISTS "Students can view only their own record" ON public.studen
 CREATE POLICY "Students can view only their own record"
 ON public.students FOR SELECT TO authenticated
 USING (auth_user_id = auth.uid());
+
+-- 6. Table privileges
+GRANT ALL ON TABLE public.students TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.students TO authenticated;

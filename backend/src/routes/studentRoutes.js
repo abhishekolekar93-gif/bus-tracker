@@ -38,9 +38,13 @@ router.get('/', authenticateUser, requireRole(['admin']), async (req, res) => {
 
 /**
  * POST /api/students
- * Admin only: register a single student.
+ * Admin only: register a single student, automatically create their Supabase Auth user,
+ * link the generated Auth UUID in `students`, ensure `profiles` role is `student`,
+ * and send a password setup invitation email.
  */
 router.post('/', authenticateUser, requireRole(['admin']), async (req, res) => {
+  let createdUserId = null;
+
   try {
     const allowedDomain = getAllowedCollegeDomain();
     if (!allowedDomain) {
@@ -58,7 +62,7 @@ router.post('/', authenticateUser, requireRole(['admin']), async (req, res) => {
     if (!cleanId || !cleanName || !cleanEmail) {
       return res.status(400).json({
         success: false,
-        message: 'student_id, full_name, and official_email are required.',
+        message: 'Student ID / USN, Full Name, and Official College Email are required.',
       });
     }
 
@@ -69,36 +73,135 @@ router.post('/', authenticateUser, requireRole(['admin']), async (req, res) => {
       });
     }
 
+    // Check duplicate USN
+    const { data: existingById, error: idCheckErr } = await supabaseAdmin
+      .from('students')
+      .select('id')
+      .eq('student_id', cleanId)
+      .maybeSingle();
+
+    if (idCheckErr) throw idCheckErr;
+    if (existingById) {
+      return res.status(409).json({
+        success: false,
+        message: 'A student with this Student ID / USN already exists.',
+      });
+    }
+
+    // Check duplicate official email
+    const { data: existingByEmail, error: emailCheckErr } = await supabaseAdmin
+      .from('students')
+      .select('id')
+      .eq('official_email', cleanEmail)
+      .maybeSingle();
+
+    if (emailCheckErr) throw emailCheckErr;
+    if (existingByEmail) {
+      return res.status(409).json({
+        success: false,
+        message: 'A student with this official college email already exists.',
+      });
+    }
+
     const targetStatus = VALID_STATUSES.includes(status) ? status : 'pending';
 
-    const { data, error } = await supabaseAdmin
+    // Create Supabase Auth user (no shared default password; email confirmed for student login)
+    const { data: authData, error: authErr } = await supabaseAdmin.auth.admin.createUser({
+      email: cleanEmail,
+      email_confirm: true,
+      user_metadata: {
+        full_name: cleanName,
+        student_id: cleanId,
+        role: 'student',
+      },
+    });
+
+    if (authErr || !authData?.user?.id) {
+      const msg = authErr?.message || 'Failed to create student authentication account.';
+      const isDuplicateAuth = /already\s+(been\s+)?registered|already\s+exists/i.test(msg);
+      return res.status(isDuplicateAuth ? 409 : 400).json({
+        success: false,
+        message: isDuplicateAuth
+          ? 'An authentication account with this email already exists.'
+          : `Authentication account creation failed: ${msg}`,
+      });
+    }
+
+    createdUserId = authData.user.id;
+
+    // Ensure profiles row exists with 'student' role
+    const { error: profileErr } = await supabaseAdmin
+      .from('profiles')
+      .upsert(
+        {
+          id: createdUserId,
+          email: cleanEmail,
+          full_name: cleanName,
+          role: 'student',
+        },
+        { onConflict: 'id' }
+      );
+
+    if (profileErr) {
+      throw new Error(`Failed to assign student role profile: ${profileErr.message}`);
+    }
+
+    // Insert student record linked to the generated Auth UUID
+    const { data, error: insertErr } = await supabaseAdmin
       .from('students')
       .insert([{
         student_id: cleanId,
         full_name: cleanName,
         official_email: cleanEmail,
+        auth_user_id: createdUserId,
         status: targetStatus,
       }])
       .select('id, student_id, full_name, official_email, auth_user_id, status, created_at')
       .single();
 
-    if (error) {
-      if (error.code === '23505') {
-        return res.status(409).json({
-          success: false,
-          message: 'A student with this Student ID or official email already exists.',
-        });
+    if (insertErr) {
+      if (insertErr.code === '23505') {
+        throw Object.assign(
+          new Error('A student with this Student ID or official email already exists.'),
+          { statusCode: 409 }
+        );
       }
-      throw error;
+      throw new Error(`Database insertion failed: ${insertErr.message}`);
+    }
+
+    // Send secure password setup invitation to the student's official email
+    const resetOptions = process.env.STUDENT_PASSWORD_RESET_REDIRECT_URL
+      ? { redirectTo: process.env.STUDENT_PASSWORD_RESET_REDIRECT_URL }
+      : undefined;
+
+    const { error: inviteErr } = await supabaseAdmin.auth.resetPasswordForEmail(
+      cleanEmail,
+      resetOptions
+    );
+
+    if (inviteErr) {
+      return res.status(201).json({
+        success: true,
+        invitation_sent: false,
+        invitation_error: inviteErr.message,
+        message: `Student registered and Auth account created, but password setup invitation email failed: ${inviteErr.message}`,
+        data,
+      });
     }
 
     return res.status(201).json({
       success: true,
-      message: 'Student registered successfully.',
+      invitation_sent: true,
+      message: 'Student registered, Auth account created, and password setup invitation sent.',
       data,
     });
   } catch (error) {
-    return res.status(500).json({
+    // Clean up newly created Auth user if profile/database insertion failed
+    if (createdUserId) {
+      await supabaseAdmin.auth.admin.deleteUser(createdUserId).catch(() => {});
+    }
+
+    return res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || 'Failed to add student.',
     });

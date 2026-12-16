@@ -94,13 +94,27 @@ export default function StudentsPage() {
     e.preventDefault();
     try {
       setSubmitting(true);
-      await api.post('/students', formData);
-      showToast('success', `${formData.full_name} added successfully.`);
+      const res = await api.post('/students', formData);
+      if (res.data?.invitation_sent === false) {
+        showToast(
+          'error',
+          res.data?.message ||
+            `${formData.full_name} was added, but the password setup invitation email failed.`
+        );
+      } else {
+        showToast(
+          'success',
+          res.data?.message || `${formData.full_name} added successfully.`
+        );
+      }
       setIsAddModalOpen(false);
       setFormData({ student_id: '', full_name: '', official_email: '', status: 'approved' });
       await loadStudents();
     } catch (err) {
-      showToast('error', err.response?.data?.message || 'Failed to add student.');
+      showToast(
+        'error',
+        err.response?.data?.message || err.message || 'Failed to add student.'
+      );
     } finally {
       setSubmitting(false);
     }
