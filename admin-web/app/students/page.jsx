@@ -60,6 +60,7 @@ export default function StudentsPage() {
     student_id: '',
     full_name: '',
     official_email: '',
+    password: '',
     status: 'approved',
   });
 
@@ -108,7 +109,7 @@ export default function StudentsPage() {
         );
       }
       setIsAddModalOpen(false);
-      setFormData({ student_id: '', full_name: '', official_email: '', status: 'approved' });
+      setFormData({ student_id: '', full_name: '', official_email: '', password: '', status: 'approved' });
       await loadStudents();
     } catch (err) {
       showToast(
@@ -452,6 +453,18 @@ export default function StudentsPage() {
                   placeholder={allowedDomain ? `student@${allowedDomain}` : 'student@college-domain.edu'}
                   value={formData.official_email}
                   onChange={(e) => setFormData({ ...formData, official_email: e.target.value })}
+                />
+              </div>
+              <div className="form-group">
+                <label className="form-label">Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  className="form-control"
+                  placeholder="Min. 6 characters"
+                  value={formData.password}
+                  onChange={(e) => setFormData({ ...formData, password: e.target.value })}
                 />
               </div>
               <div className="form-group">

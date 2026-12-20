@@ -54,15 +54,22 @@ router.post('/', authenticateUser, requireRole(['admin']), async (req, res) => {
       });
     }
 
-    const { student_id, full_name, official_email, status = 'approved' } = req.body;
+    const { student_id, full_name, official_email, password, status = 'approved' } = req.body;
     const cleanId = typeof student_id === 'string' ? student_id.trim() : '';
     const cleanName = typeof full_name === 'string' ? full_name.trim() : '';
     const cleanEmail = normalizeEmail(official_email);
 
-    if (!cleanId || !cleanName || !cleanEmail) {
+    if (!cleanId || !cleanName || !cleanEmail || !password) {
       return res.status(400).json({
         success: false,
-        message: 'Student ID / USN, Full Name, and Official College Email are required.',
+        message: 'Student ID / USN, Full Name, Official College Email, and Password are required.',
+      });
+    }
+
+    if (typeof password !== 'string' || password.length < 6) {
+      return res.status(400).json({
+        success: false,
+        message: 'Password must be at least 6 characters.',
       });
     }
 
@@ -105,9 +112,10 @@ router.post('/', authenticateUser, requireRole(['admin']), async (req, res) => {
 
     const targetStatus = VALID_STATUSES.includes(status) ? status : 'pending';
 
-    // Create Supabase Auth user (no shared default password; email confirmed for student login)
+    // Create Supabase Auth user with admin-specified password and confirmed email
     const { data: authData, error: authErr } = await supabaseAdmin.auth.admin.createUser({
       email: cleanEmail,
+      password,
       email_confirm: true,
       user_metadata: {
         full_name: cleanName,
@@ -169,30 +177,9 @@ router.post('/', authenticateUser, requireRole(['admin']), async (req, res) => {
       throw new Error(`Database insertion failed: ${insertErr.message}`);
     }
 
-    // Send secure password setup invitation to the student's official email
-    const resetOptions = process.env.STUDENT_PASSWORD_RESET_REDIRECT_URL
-      ? { redirectTo: process.env.STUDENT_PASSWORD_RESET_REDIRECT_URL }
-      : undefined;
-
-    const { error: inviteErr } = await supabaseAdmin.auth.resetPasswordForEmail(
-      cleanEmail,
-      resetOptions
-    );
-
-    if (inviteErr) {
-      return res.status(201).json({
-        success: true,
-        invitation_sent: false,
-        invitation_error: inviteErr.message,
-        message: `Student registered and Auth account created, but password setup invitation email failed: ${inviteErr.message}`,
-        data,
-      });
-    }
-
     return res.status(201).json({
       success: true,
-      invitation_sent: true,
-      message: 'Student registered, Auth account created, and password setup invitation sent.',
+      message: 'Student registered and login account created successfully.',
       data,
     });
   } catch (error) {
