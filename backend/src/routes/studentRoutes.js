@@ -44,6 +44,7 @@ router.get('/', authenticateUser, requireRole(['admin']), async (req, res) => {
  */
 router.post('/', authenticateUser, requireRole(['admin']), async (req, res) => {
   let createdUserId = null;
+  let reusedExistingAuth = false;
 
   try {
     const allowedDomain = getAllowedCollegeDomain();
@@ -127,15 +128,68 @@ router.post('/', authenticateUser, requireRole(['admin']), async (req, res) => {
     if (authErr || !authData?.user?.id) {
       const msg = authErr?.message || 'Failed to create student authentication account.';
       const isDuplicateAuth = /already\s+(been\s+)?registered|already\s+exists/i.test(msg);
-      return res.status(isDuplicateAuth ? 409 : 400).json({
-        success: false,
-        message: isDuplicateAuth
-          ? 'An authentication account with this email already exists.'
-          : `Authentication account creation failed: ${msg}`,
-      });
-    }
 
-    createdUserId = authData.user.id;
+      if (!isDuplicateAuth) {
+        return res.status(400).json({
+          success: false,
+          message: `Authentication account creation failed: ${msg}`,
+        });
+      }
+
+      // Check if this is an orphaned Auth account (not an admin/driver and not in students)
+      const { data: usersList } = await supabaseAdmin.auth.admin.listUsers({
+        page: 1,
+        perPage: 1000,
+      });
+      const existingAuthUser = usersList?.users?.find(
+        (u) => normalizeEmail(u.email) === cleanEmail
+      );
+
+      if (!existingAuthUser) {
+        return res.status(409).json({
+          success: false,
+          message: 'An authentication account with this email already exists.',
+        });
+      }
+
+      const { data: existingProfile } = await supabaseAdmin
+        .from('profiles')
+        .select('role')
+        .eq('id', existingAuthUser.id)
+        .maybeSingle();
+
+      if (existingProfile?.role === 'admin' || existingProfile?.role === 'driver') {
+        return res.status(409).json({
+          success: false,
+          message: `This email belongs to an existing ${existingProfile.role} account.`,
+        });
+      }
+
+      const { error: updateAuthErr } = await supabaseAdmin.auth.admin.updateUserById(
+        existingAuthUser.id,
+        {
+          password,
+          email_confirm: true,
+          user_metadata: {
+            full_name: cleanName,
+            student_id: cleanId,
+            role: 'student',
+          },
+        }
+      );
+
+      if (updateAuthErr) {
+        return res.status(409).json({
+          success: false,
+          message: 'An authentication account with this email already exists.',
+        });
+      }
+
+      createdUserId = existingAuthUser.id;
+      reusedExistingAuth = true;
+    } else {
+      createdUserId = authData.user.id;
+    }
 
     // Ensure profiles row exists with 'student' role
     const { error: profileErr } = await supabaseAdmin
@@ -184,7 +238,7 @@ router.post('/', authenticateUser, requireRole(['admin']), async (req, res) => {
     });
   } catch (error) {
     // Clean up newly created Auth user if profile/database insertion failed
-    if (createdUserId) {
+    if (createdUserId && !reusedExistingAuth) {
       await supabaseAdmin.auth.admin.deleteUser(createdUserId).catch(() => {});
     }
 
@@ -324,13 +378,24 @@ router.patch('/:id/status', authenticateUser, requireRole(['admin']), async (req
 
 /**
  * DELETE /api/students/:id
- * Admin only: delete a student record.
+ * Admin only: delete a student record and its linked Supabase Auth user.
  */
 router.delete('/:id', authenticateUser, requireRole(['admin']), async (req, res) => {
   try {
     const { id } = req.params;
+
+    const { data: existing } = await supabaseAdmin
+      .from('students')
+      .select('auth_user_id')
+      .eq('id', id)
+      .maybeSingle();
+
     const { error } = await supabaseAdmin.from('students').delete().eq('id', id);
     if (error) throw error;
+
+    if (existing?.auth_user_id) {
+      await supabaseAdmin.auth.admin.deleteUser(existing.auth_user_id).catch(() => {});
+    }
 
     return res.json({ success: true, message: 'Student removed successfully.' });
   } catch (error) {
