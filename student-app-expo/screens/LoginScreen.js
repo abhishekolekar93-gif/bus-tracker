@@ -1,4 +1,3 @@
-import React, { useState } from 'react';
 import {
   View,
   Text,
@@ -10,39 +9,14 @@ import {
   Platform,
   ScrollView,
 } from 'react-native';
-import * as WebBrowser from 'expo-web-browser';
-import { makeRedirectUri } from 'expo-auth-session';
 import { supabase } from '../lib/supabase';
 import api from '../lib/api';
-
-WebBrowser.maybeCompleteAuthSession();
-
-function extractAuthParams(url) {
-  const params = {};
-  if (!url) return params;
-  const [, queryAndHash] = url.split('?');
-  const [queryPart, hashPartFromQuery] = (queryAndHash || '').split('#');
-  const hashPart = hashPartFromQuery || url.split('#')[1] || '';
-
-  [queryPart, hashPart].forEach((segment) => {
-    if (!segment) return;
-    segment.split('&').forEach((pair) => {
-      const [k, v] = pair.split('=');
-      if (k && v !== undefined) {
-        params[decodeURIComponent(k)] = decodeURIComponent(v);
-      }
-    });
-  });
-
-  return params;
-}
 
 export default function LoginScreen({ onLoginSuccess, initialError = '' }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState(initialError);
   const [submitting, setSubmitting] = useState(false);
-  const [googleLoading, setGoogleLoading] = useState(false);
 
   const verifyWithBackend = async (authUser) => {
     try {
@@ -63,76 +37,12 @@ export default function LoginScreen({ onLoginSuccess, initialError = '' }) {
         student: verifiedStudent,
       });
     } catch (err) {
-      await supabase.auth.signOut().catch(() => {});
+      await supabase.auth.signOut().catch(() => { });
       const msg =
         err.response?.data?.message ||
         err.message ||
         'College verification failed.';
       throw new Error(msg);
-    }
-  };
-
-  const handleGoogleLogin = async () => {
-    setError('');
-    setGoogleLoading(true);
-
-    try {
-      const redirectTo = makeRedirectUri({ scheme: 'campusbusstudent' });
-
-      const { data, error: oauthErr } = await supabase.auth.signInWithOAuth({
-        provider: 'google',
-        options: {
-          redirectTo,
-          skipBrowserRedirect: true,
-          queryParams: {
-            prompt: 'select_account',
-          },
-        },
-      });
-
-      if (oauthErr) throw oauthErr;
-      if (!data?.url) throw new Error('Unable to start Google sign-in.');
-
-      const result = await WebBrowser.openAuthSessionAsync(data.url, redirectTo);
-
-      if (result.type === 'cancel' || result.type === 'dismiss') {
-        setError('Google sign-in was cancelled.');
-        return;
-      }
-
-      if (result.type !== 'success' || !result.url) {
-        throw new Error('Google authentication did not complete.');
-      }
-
-      const params = extractAuthParams(result.url);
-
-      if (params.error_description || params.error) {
-        throw new Error(params.error_description || params.error);
-      }
-
-      let sessionUser = null;
-
-      if (params.code) {
-        const { data: exchData, error: exchErr } =
-          await supabase.auth.exchangeCodeForSession(params.code);
-        if (exchErr) throw exchErr;
-        sessionUser = exchData?.session?.user;
-      } else if (params.access_token && params.refresh_token) {
-        const { data: sessData, error: sessErr } = await supabase.auth.setSession({
-          access_token: params.access_token,
-          refresh_token: params.refresh_token,
-        });
-        if (sessErr) throw sessErr;
-        sessionUser = sessData?.session?.user;
-      } else {
-        throw new Error('Authentication tokens missing from Google redirect.');
-      }
-
-      await verifyWithBackend(sessionUser);
-    } catch (err) {
-      setError(err.message || 'Google login failed. Please try again.');
-    } finally {
-      setGoogleLoading(false);
     }
   };
 
@@ -160,12 +70,13 @@ export default function LoginScreen({ onLoginSuccess, initialError = '' }) {
     }
   };
 
-  const busy = submitting || googleLoading;
+  const busy = submitting;
 
   return (
     <KeyboardAvoidingView
       style={styles.container}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      keyboardVerticalOffset={Platform.OS === 'ios' ? 12 : 0}
     >
       <View style={styles.bgSkyCircle} pointerEvents="none" />
       <View style={styles.bgMintCircle} pointerEvents="none" />
@@ -192,26 +103,6 @@ export default function LoginScreen({ onLoginSuccess, initialError = '' }) {
             <Text style={styles.errorText}>{error}</Text>
           </View>
         ) : null}
-
-        {/* Google OAuth Button */}
-        <TouchableOpacity
-          style={[styles.googleBtn, busy && styles.btnDisabled]}
-          onPress={handleGoogleLogin}
-          disabled={busy}
-          activeOpacity={0.85}
-        >
-          {googleLoading ? (
-            <ActivityIndicator color="#0f172a" size="small" />
-          ) : (
-            <Text style={styles.googleBtnText}>G  Continue with Google</Text>
-          )}
-        </TouchableOpacity>
-
-        <View style={styles.dividerRow}>
-          <View style={styles.dividerLine} />
-          <Text style={styles.dividerText}>OR USE COLLEGE PASSWORD</Text>
-          <View style={styles.dividerLine} />
-        </View>
 
         <View style={styles.form}>
           <View style={styles.fieldGroup}>

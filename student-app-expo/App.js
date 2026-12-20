@@ -66,8 +66,13 @@ export default function App() {
   };
 
   return (
-    <SafeAreaView style={styles.safeArea}>
-      <StatusBar style="dark" />
+    <SafeAreaView
+      style={[
+        styles.safeArea,
+        { backgroundColor: user ? '#1e3a8a' : '#eef6ff' },
+      ]}
+    >
+      <StatusBar style={user ? 'light' : 'dark'} />
       {loading ? (
         <View style={styles.loader}>
           <ActivityIndicator size="large" color="#2563eb" />

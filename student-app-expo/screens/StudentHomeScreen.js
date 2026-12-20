@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -10,6 +10,7 @@ import {
   Modal,
   FlatList,
   Linking,
+  Platform,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import api, { API_BASE_URL } from '../lib/api';
@@ -30,14 +31,18 @@ export default function StudentHomeScreen({ user, profile, onLogout }) {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [roadEtaMap, setRoadEtaMap] = useState({});
+  const isFetchingRef = useRef(false);
+  const hasDataRef = useRef(false);
 
   const routeStorageKey = `student_route_${user?.id || 'default'}`;
   const stopStorageKey = `student_stop_${user?.id || 'default'}`;
 
   const fetchAllData = useCallback(async (isInitial = false) => {
+    if (isFetchingRef.current && !isInitial) return;
+    isFetchingRef.current = true;
+
     try {
       if (isInitial) setLoading(true);
-      setError('');
 
       const [routeRes, busRes, tripRes, locRes] = await Promise.all([
         api.get('/routes'),
@@ -51,6 +56,8 @@ export default function StudentHomeScreen({ user, profile, onLogout }) {
       setBuses(busRes.data?.data || []);
       setActiveTrips(tripRes.data?.data || []);
       setLiveLocations(locRes.data?.data || []);
+      hasDataRef.current = true;
+      setError('');
 
       if (!selectedRouteId && routeList.length > 0) {
         const savedRouteId = await AsyncStorage.getItem(routeStorageKey);
@@ -67,10 +74,13 @@ export default function StudentHomeScreen({ user, profile, onLogout }) {
         if (matchedStop) setSelectedStopId(matchedStop.id);
       }
     } catch (err) {
-      setError(
-        `Unable to connect to backend (${API_BASE_URL}). Make sure backend is running.`
-      );
+      if (isInitial || !hasDataRef.current) {
+        setError(
+          `Unable to connect to backend (${API_BASE_URL}). Make sure backend is running.`
+        );
+      }
     } finally {
+      isFetchingRef.current = false;
       setLoading(false);
       setRefreshing(false);
     }
@@ -104,8 +114,13 @@ export default function StudentHomeScreen({ user, profile, onLogout }) {
   };
 
   const openInMaps = (lat, lng) => {
-    const url = `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`;
-    Linking.openURL(url);
+    const url =
+      Platform.OS === 'ios'
+        ? `https://maps.apple.com/?ll=${lat},${lng}&q=Campus+Bus`
+        : `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`;
+    Linking.openURL(url).catch((err) =>
+      console.error('Failed to open maps:', err)
+    );
   };
 
   const selectedRoute = routes.find((r) => r.id === selectedRouteId);
@@ -170,8 +185,8 @@ export default function StudentHomeScreen({ user, profile, onLogout }) {
     <View style={styles.container}>
       {/* Header */}
       <View style={styles.topBar}>
-        <View>
-          <Text style={styles.studentName}>
+        <View style={{ flex: 1, marginRight: 10 }}>
+          <Text style={styles.studentName} numberOfLines={1}>
             Hi, {profile?.full_name || 'Student'}
           </Text>
           <Text style={styles.subText}>Live Campus Bus Tracker</Text>
@@ -671,6 +686,7 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 22,
     borderTopRightRadius: 22,
     padding: 20,
+    paddingBottom: Platform.OS === 'ios' ? 32 : 20,
     maxHeight: '75%',
   },
   modalTitle: {
