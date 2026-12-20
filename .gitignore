@@ -8,6 +8,7 @@ build/
 dist/
 .next/
 out/
+.expo/
 
 # Environment variables & secrets
 .env
