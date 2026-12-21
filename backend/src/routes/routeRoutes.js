@@ -7,6 +7,7 @@ import {
   DEFAULT_STOP_GEOFENCE_METERS,
   distanceFromChikodiKm,
 } from '../utils/geofence.js';
+import { isMissingColumnError } from '../utils/pingOrdering.js';
 
 const router = Router();
 
@@ -387,7 +388,7 @@ router.post('/:id/stops', authenticateUser, requireRole(['admin']), async (req, 
       .single();
 
     // Graceful fallback if migration 003_stop_geofence_radius.sql hasn't been applied yet
-    if (error && error.code === '42703') {
+    if (isMissingColumnError(error)) {
       ({ data, error } = await supabaseAdmin
         .from('bus_stops')
         .insert([basePayload])
@@ -453,7 +454,7 @@ router.put('/stops/:stopId', authenticateUser, requireRole(['admin']), async (re
       .select()
       .single();
 
-    if (error && error.code === '42703') {
+    if (isMissingColumnError(error)) {
       ({ data, error } = await supabaseAdmin
         .from('bus_stops')
         .update(basePayload)

@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { authenticateUser, requireRole } from '../middlewares/auth.js';
 import { supabaseAdmin } from '../config/supabase.js';
 import { distanceFromRouteKm, evaluateStopGeofences } from '../utils/geofence.js';
+import { evaluatePingOrdering, isMissingColumnError } from '../utils/pingOrdering.js';
 
 const router = Router();
 const GEOFENCE_RADIUS_KM = parseFloat(process.env.GEOFENCE_RADIUS_KM || '60.0');
@@ -53,11 +54,6 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
       });
     }
 
-    const parsedRecordedAt = recorded_at ? new Date(recorded_at) : new Date();
-    const timestamp = Number.isNaN(parsedRecordedAt.getTime())
-      ? new Date().toISOString()
-      : parsedRecordedAt.toISOString();
-
     // 1. Verify driver identity & active trip ownership in parallel
     const [{ data: driver }, tripQuery] = await Promise.all([
       supabaseAdmin
@@ -75,7 +71,7 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
 
     let trip = tripQuery.data;
     let tripError = tripQuery.error;
-    if (tripError && tripError.code === '42703') {
+    if (isMissingColumnError(tripError)) {
       ({ data: trip, error: tripError } = await supabaseAdmin
         .from('trips')
         .select('id, bus_id, driver_id, status, route_id, start_time')
@@ -105,8 +101,8 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
       });
     }
 
-    // 2. Fetch latest assignment and current bus_locations timestamp in parallel
-    const [{ data: activeAssignment }, { data: existingLiveLoc }] = await Promise.all([
+    // 2. Fetch latest assignment and latest location_history.recorded_at for THIS trip in parallel
+    const [{ data: activeAssignment }, { data: latestTripHistory }] = await Promise.all([
       supabaseAdmin
         .from('bus_assignments')
         .select('route_id, assigned_at')
@@ -116,20 +112,32 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
         .limit(1)
         .maybeSingle(),
       supabaseAdmin
-        .from('bus_locations')
-        .select('updated_at')
-        .eq('bus_id', bus_id)
+        .from('location_history')
+        .select('recorded_at')
+        .eq('trip_id', trip_id)
+        .order('recorded_at', { ascending: false })
+        .limit(1)
         .maybeSingle(),
     ]);
 
-    // Reject out-of-order pings older than what is already saved
-    if (
-      existingLiveLoc?.updated_at &&
-      new Date(timestamp).getTime() < new Date(existingLiveLoc.updated_at).getTime()
-    ) {
+    const ordering = evaluatePingOrdering({
+      recordedAt: recorded_at,
+      latestTripRecordedAt: latestTripHistory?.recorded_at || null,
+      serverNow: new Date(),
+    });
+
+    // Drop genuinely out-of-order pings for the same trip
+    if (!ordering.accepted) {
+      console.warn('[location/update] Dropped stale ping', {
+        trip_id,
+        bus_id,
+        recorded_at,
+        latest_trip_recorded_at: latestTripHistory?.recorded_at || null,
+      });
+
       return res.json({
         success: true,
-        shared: true,
+        shared: false,
         stale_ping_ignored: true,
         current_stop_order: trip.current_stop_order ?? 0,
         last_stop_id: trip.last_stop_id ?? null,
@@ -197,7 +205,7 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
           last_stop_id: lastStopId,
         })
         .eq('id', trip.id);
-      if (progressErr && progressErr.code !== '42703') {
+      if (progressErr && !isMissingColumnError(progressErr)) {
         console.error('Failed to update trip stop progress:', progressErr.message);
       }
     }
@@ -205,7 +213,7 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
     const nextStop =
       orderedStops.find((s) => Number(s.stop_order) > currentStopOrder) || null;
 
-    // 4. Upsert into bus_locations and append to location_history in parallel
+    // 4. Upsert into bus_locations (server time) and append to location_history in parallel
     const [{ error: liveError }, { error: historyError }] = await Promise.all([
       supabaseAdmin
         .from('bus_locations')
@@ -217,7 +225,7 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
             longitude: lng,
             speed: spd,
             heading: hdg,
-            updated_at: timestamp,
+            updated_at: ordering.liveUpdatedAt,
           },
           { onConflict: 'bus_id' }
         ),
@@ -230,7 +238,7 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
           longitude: lng,
           speed: spd,
           heading: hdg,
-          recorded_at: timestamp,
+          recorded_at: ordering.historyRecordedAt,
         }]),
     ]);
 
@@ -262,7 +270,7 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
         bus_id,
         latitude: lat,
         longitude: lng,
-        updated_at: timestamp,
+        updated_at: ordering.liveUpdatedAt,
       },
     });
   } catch (error) {

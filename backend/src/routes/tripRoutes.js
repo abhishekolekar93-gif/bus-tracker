@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { authenticateUser, requireRole } from '../middlewares/auth.js';
 import { supabaseAdmin } from '../config/supabase.js';
+import { isMissingColumnError } from '../utils/pingOrdering.js';
 
 const router = Router();
 
@@ -28,7 +29,7 @@ router.get('/active', authenticateUser, async (req, res) => {
       `)
       .eq('status', 'in_progress');
 
-    if (error && error.code === '42703') {
+    if (isMissingColumnError(error)) {
       ({ data: activeTrips, error } = await supabaseAdmin
         .from('trips')
         .select(`
@@ -86,7 +87,7 @@ router.get('/my-current', authenticateUser, requireRole(['driver']), async (req,
       .eq('status', 'in_progress')
       .maybeSingle();
 
-    if (tripErr && tripErr.code === '42703') {
+    if (isMissingColumnError(tripErr)) {
       ({ data: currentTrip } = await supabaseAdmin
         .from('trips')
         .select(`
@@ -213,7 +214,7 @@ router.post('/start', authenticateUser, requireRole(['driver']), async (req, res
       .select()
       .single();
 
-    if (tripErr && tripErr.code === '42703') {
+    if (isMissingColumnError(tripErr)) {
       ({ data: newTrip, error: tripErr } = await supabaseAdmin
         .from('trips')
         .insert([baseTrip])
