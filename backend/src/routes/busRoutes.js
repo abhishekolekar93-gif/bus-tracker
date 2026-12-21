@@ -187,11 +187,17 @@ router.post('/:id/assign', authenticateUser, requireRole(['admin']), async (req,
       return res.status(400).json({ success: false, message: 'driver_id and route_id are required.' });
     }
 
-    // Deactivate existing active assignments for this bus
-    await supabaseAdmin
-      .from('bus_assignments')
-      .update({ is_active: false })
-      .eq('bus_id', bus_id);
+    // Deactivate existing active assignments for this bus and for this driver
+    await Promise.all([
+      supabaseAdmin
+        .from('bus_assignments')
+        .update({ is_active: false })
+        .eq('bus_id', bus_id),
+      supabaseAdmin
+        .from('bus_assignments')
+        .update({ is_active: false })
+        .eq('driver_id', driver_id),
+    ]);
 
     // Create new active assignment
     const { data, error } = await supabaseAdmin

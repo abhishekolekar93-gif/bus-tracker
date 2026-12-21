@@ -320,26 +320,31 @@ router.post('/register-driver', authenticateUser, requireRole(['admin']), async 
         targetRouteId = existingBusAssign?.route_id || null;
       }
 
-      if (targetRouteId) {
-        await supabaseAdmin
-          .from('bus_assignments')
-          .update({ is_active: false })
-          .eq('bus_id', bus_id);
-
-        const { data: assignData, error: assignErr } = await supabaseAdmin
-          .from('bus_assignments')
-          .insert([{
-            bus_id,
-            driver_id: driver.id,
-            route_id: targetRouteId,
-            is_active: true,
-          }])
-          .select()
-          .single();
-
-        if (assignErr) throw assignErr;
-        assignment = assignData;
+      if (!targetRouteId) {
+        throw Object.assign(
+          new Error('A route is required when assigning a bus to a driver.'),
+          { statusCode: 400 }
+        );
       }
+
+      await supabaseAdmin
+        .from('bus_assignments')
+        .update({ is_active: false })
+        .eq('bus_id', bus_id);
+
+      const { data: assignData, error: assignErr } = await supabaseAdmin
+        .from('bus_assignments')
+        .insert([{
+          bus_id,
+          driver_id: driver.id,
+          route_id: targetRouteId,
+          is_active: true,
+        }])
+        .select()
+        .single();
+
+      if (assignErr) throw assignErr;
+      assignment = assignData;
     }
 
     return res.status(201).json({

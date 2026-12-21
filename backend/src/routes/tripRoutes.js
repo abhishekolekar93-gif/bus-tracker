@@ -102,7 +102,7 @@ router.get('/my-current', authenticateUser, requireRole(['driver']), async (req,
         .maybeSingle());
     }
 
-    // 3. Query assigned bus & route even if no trip is currently in progress
+    // 3. Query assigned bus & route (newest first, limit 1) even if no trip is currently in progress
     const { data: assignment } = await supabaseAdmin
       .from('bus_assignments')
       .select(`
@@ -112,6 +112,8 @@ router.get('/my-current', authenticateUser, requireRole(['driver']), async (req,
       `)
       .eq('driver_id', driver.id)
       .eq('is_active', true)
+      .order('assigned_at', { ascending: false })
+      .limit(1)
       .maybeSingle();
 
     return res.json({
@@ -128,17 +130,11 @@ router.get('/my-current', authenticateUser, requireRole(['driver']), async (req,
 
 /**
  * POST /api/trips/start
- * Driver starts a trip.
+ * Driver starts a trip using their admin-assigned bus and route from bus_assignments.
  * Sets trip status to 'in_progress', updates bus status to 'active'.
  */
 router.post('/start', authenticateUser, requireRole(['driver']), async (req, res) => {
   try {
-    const { bus_id, route_id } = req.body;
-
-    if (!bus_id || !route_id) {
-      return res.status(400).json({ success: false, message: 'bus_id and route_id are required to start a trip.' });
-    }
-
     // 1. Get driver id
     const { data: driver, error: driverErr } = await supabaseAdmin
       .from('drivers')
@@ -150,7 +146,28 @@ router.post('/start', authenticateUser, requireRole(['driver']), async (req, res
       return res.status(404).json({ success: false, message: 'Driver profile not found.' });
     }
 
-    // 2. Ensure no active trip already exists for this driver
+    // 2. Look up the driver's active bus assignment (ignore bus_id/route_id from request)
+    const { data: assignment, error: assignErr } = await supabaseAdmin
+      .from('bus_assignments')
+      .select('bus_id, route_id')
+      .eq('driver_id', driver.id)
+      .eq('is_active', true)
+      .order('assigned_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (assignErr) throw assignErr;
+
+    if (!assignment?.bus_id || !assignment?.route_id) {
+      return res.status(400).json({
+        success: false,
+        message: 'No bus assigned to you. Ask the admin to assign a bus and route.',
+      });
+    }
+
+    const { bus_id, route_id } = assignment;
+
+    // 3. Ensure no active trip already exists for this driver
     const { data: existingTrip } = await supabaseAdmin
       .from('trips')
       .select('id')
@@ -166,7 +183,7 @@ router.post('/start', authenticateUser, requireRole(['driver']), async (req, res
       });
     }
 
-    // 2b. Ensure this bus does not already have a live trip by another driver
+    // 4. Ensure this bus does not already have a live trip by another driver
     const { data: activeBusTrip } = await supabaseAdmin
       .from('trips')
       .select('id')
@@ -179,23 +196,6 @@ router.post('/start', authenticateUser, requireRole(['driver']), async (req, res
         success: false,
         message: 'This bus already has an active trip in progress.',
         trip_id: activeBusTrip.id,
-      });
-    }
-
-    // 2c. If bus has an active assignment, verify it belongs to this driver
-    const { data: busAssignment } = await supabaseAdmin
-      .from('bus_assignments')
-      .select('driver_id')
-      .eq('bus_id', bus_id)
-      .eq('is_active', true)
-      .order('assigned_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (busAssignment && busAssignment.driver_id !== driver.id) {
-      return res.status(403).json({
-        success: false,
-        message: 'Forbidden: This bus is currently assigned to another driver.',
       });
     }
 

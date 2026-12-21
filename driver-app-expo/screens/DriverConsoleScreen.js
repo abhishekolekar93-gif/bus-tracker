@@ -7,8 +7,6 @@ import {
   ScrollView,
   ActivityIndicator,
   Alert,
-  Modal,
-  FlatList,
   AppState,
 } from 'react-native';
 import * as Location from 'expo-location';
@@ -18,16 +16,16 @@ import { createSpeedTracker } from '../lib/speed';
 export default function DriverConsoleScreen({ profile, driver, onLogout }) {
   const [buses, setBuses] = useState([]);
   const [routes, setRoutes] = useState([]);
+  const [assignment, setAssignment] = useState(null);
   const [selectedBusId, setSelectedBusId] = useState('');
   const [selectedRouteId, setSelectedRouteId] = useState('');
-  const [assignedBusId, setAssignedBusId] = useState('');
   const [activeTrip, setActiveTrip] = useState(null);
   const [loadingData, setLoadingData] = useState(true);
   const [loadError, setLoadError] = useState('');
 
-  const [pickerModal, setPickerModal] = useState(null); // 'bus' | 'route' | null
   const [useSimulation, setUseSimulation] = useState(false);
   const [gpsError, setGpsError] = useState('');
+  const [gpsTimedOut, setGpsTimedOut] = useState(false);
   const [geofenceStatus, setGeofenceStatus] = useState(null);
   const [currentStopOrder, setCurrentStopOrder] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -44,6 +42,8 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
 
   const locationSubRef = useRef(null);
   const simIntervalRef = useRef(null);
+  const gpsTimeoutRef = useRef(null);
+  const isStartingGpsRef = useRef(false);
   const stepIndexRef = useRef(0);
   const speedTrackerRef = useRef(createSpeedTracker({ alpha: 0.4 }));
   const activeTripRef = useRef(null);
@@ -89,19 +89,19 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
       const routeList = routeRes.data?.data || [];
       const myCurrent = myCurrentRes.data?.data || {};
       const existing = myCurrent.active_trip || null;
-      const assignment = myCurrent.assignment || null;
+      const driverAssignment = myCurrent.assignment || null;
 
       setBuses(busList);
       setRoutes(routeList);
-      setAssignedBusId(assignment?.bus?.id || '');
+      setAssignment(driverAssignment);
 
       const preferredBusId =
-        existing?.bus?.id || assignment?.bus?.id || busList[0]?.id || '';
+        existing?.bus?.id || driverAssignment?.bus?.id || '';
       const preferredRouteId =
-        existing?.route?.id || assignment?.route?.id || routeList[0]?.id || '';
+        existing?.route?.id || driverAssignment?.route?.id || '';
 
-      if (preferredBusId) setSelectedBusId(preferredBusId);
-      if (preferredRouteId) setSelectedRouteId(preferredRouteId);
+      setSelectedBusId(preferredBusId);
+      setSelectedRouteId(preferredRouteId);
 
       if (existing) {
         setActiveTrip(existing);
@@ -169,6 +169,11 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
         }).catch(() => {});
       }
 
+      if (gpsTimeoutRef.current) {
+        clearTimeout(gpsTimeoutRef.current);
+        gpsTimeoutRef.current = null;
+      }
+      setGpsTimedOut(false);
       setGpsError('');
       setTelemetry((prev) => ({
         latitude: lat,
@@ -180,8 +185,10 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
         pingCount: payload.shared === false ? prev.pingCount : prev.pingCount + 1,
       }));
     } catch (err) {
-      console.warn('GPS ping failed:', err.message);
-      setGpsError(`Backend ping failed: ${err.message}`);
+      const serverMsg =
+        err.response?.data?.message || err.message || 'Backend ping failed';
+      console.warn('GPS ping failed:', serverMsg);
+      setGpsError(`GPS ping failed: ${serverMsg}`);
     }
   };
 
@@ -194,6 +201,12 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
       clearInterval(simIntervalRef.current);
       simIntervalRef.current = null;
     }
+    if (gpsTimeoutRef.current) {
+      clearTimeout(gpsTimeoutRef.current);
+      gpsTimeoutRef.current = null;
+    }
+    setGpsTimedOut(false);
+    isStartingGpsRef.current = false;
     speedTrackerRef.current.reset();
   };
 
@@ -202,49 +215,99 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
     availableRoutes = routes,
     forceSimulation = useSimulation
   ) => {
-    stopGpsTracking();
-    setGpsError('');
-
-    const targetBusId = trip.bus_id || trip.bus?.id || selectedBusId;
-    const targetRoute = availableRoutes.find(
-      (r) => r.id === (trip.route_id || trip.route?.id || selectedRouteId)
-    );
-    const stops = targetRoute?.bus_stops || [];
-
-    if (forceSimulation && stops.length > 0) {
-      stepIndexRef.current = 0;
-      const sendSimStep = () => {
-        const currentStop = stops[stepIndexRef.current % stops.length];
-        const jitterLat =
-          Number(currentStop.latitude) + (Math.random() - 0.5) * 0.0008;
-        const jitterLng =
-          Number(currentStop.longitude) + (Math.random() - 0.5) * 0.0008;
-        const simulatedSpeed = Math.floor(25 + Math.random() * 20);
-        const simulatedHeading = Math.floor(Math.random() * 360);
-
-        transmitLocation(
-          trip.id,
-          targetBusId,
-          jitterLat,
-          jitterLng,
-          simulatedSpeed,
-          simulatedHeading,
-          null
-        );
-        stepIndexRef.current += 1;
-      };
-      sendSimStep();
-      simIntervalRef.current = setInterval(sendSimStep, 4000);
-      return;
-    }
+    if (isStartingGpsRef.current) return;
+    isStartingGpsRef.current = true;
 
     try {
+      stopGpsTracking();
+      setGpsError('');
+      setGpsTimedOut(false);
+
+      const targetBusId = trip.bus_id || trip.bus?.id || selectedBusId;
+      const targetRoute = availableRoutes.find(
+        (r) => r.id === (trip.route_id || trip.route?.id || selectedRouteId)
+      );
+      const stops = targetRoute?.bus_stops || [];
+
+      if (forceSimulation) {
+        if (stops.length === 0) {
+          setGpsError(
+            'Cannot run Indoor Simulator: your assigned route has no stops configured.'
+          );
+          return;
+        }
+
+        stepIndexRef.current = 0;
+        const sendSimStep = () => {
+          const currentStop = stops[stepIndexRef.current % stops.length];
+          const jitterLat =
+            Number(currentStop.latitude) + (Math.random() - 0.5) * 0.0008;
+          const jitterLng =
+            Number(currentStop.longitude) + (Math.random() - 0.5) * 0.0008;
+          const simulatedSpeed = Math.floor(25 + Math.random() * 20);
+          const simulatedHeading = Math.floor(Math.random() * 360);
+
+          transmitLocation(
+            trip.id,
+            targetBusId,
+            jitterLat,
+            jitterLng,
+            simulatedSpeed,
+            simulatedHeading,
+            null
+          );
+          stepIndexRef.current += 1;
+        };
+        sendSimStep();
+        simIntervalRef.current = setInterval(sendSimStep, 4000);
+        return;
+      }
+
+      const servicesEnabled = await Location.hasServicesEnabledAsync();
+      if (!servicesEnabled) {
+        setGpsError(
+          'Phone Location/GPS is turned OFF. Turn on Location in phone settings or switch to Indoor Simulator.'
+        );
+        return;
+      }
+
       const { status } = await Location.requestForegroundPermissionsAsync();
       if (status !== 'granted') {
         setGpsError(
           'Location permission denied. Enable GPS permission in phone settings or switch to Indoor Simulator.'
         );
         return;
+      }
+
+      gpsTimeoutRef.current = setTimeout(() => {
+        setGpsTimedOut(true);
+      }, 20000);
+
+      // Send an immediate initial fix (works indoors too) so telemetry doesn't stay on "Acquiring..."
+      const initialPos =
+        (await Location.getCurrentPositionAsync({
+          accuracy: Location.Accuracy.Balanced,
+        }).catch(() => null)) ||
+        (await Location.getLastKnownPositionAsync().catch(() => null));
+
+      if (initialPos?.coords) {
+        const { latitude, longitude, heading, accuracy } = initialPos.coords;
+        const { speedKmh } = speedTrackerRef.current.update(initialPos);
+        const fixTime = new Date(
+          typeof initialPos.timestamp === 'number'
+            ? initialPos.timestamp
+            : Date.now()
+        ).toISOString();
+        transmitLocation(
+          trip.id,
+          targetBusId,
+          latitude,
+          longitude,
+          speedKmh,
+          heading || 0,
+          accuracy,
+          fixTime
+        );
       }
 
       locationSubRef.current = await Location.watchPositionAsync(
@@ -273,21 +336,20 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
       );
     } catch (err) {
       setGpsError(err.message || 'Unable to start device GPS.');
+    } finally {
+      isStartingGpsRef.current = false;
     }
   };
 
   const handleStartTrip = async () => {
-    if (!selectedBusId || !selectedRouteId) {
-      Alert.alert('Missing Selection', 'Please select both a bus and a route.');
+    if (!assignment?.bus?.id || !assignment?.route?.id) {
+      Alert.alert('No Assignment', 'No bus assigned. Contact admin.');
       return;
     }
 
     try {
       setIsSubmitting(true);
-      const res = await api.post('/trips/start', {
-        bus_id: selectedBusId,
-        route_id: selectedRouteId,
-      });
+      const res = await api.post('/trips/start');
 
       const newTrip = res.data?.data;
       if (!newTrip) throw new Error('Failed to create active trip.');
@@ -461,7 +523,9 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
                     ? telemetry.accuracy !== null
                       ? `GPS ±${Math.round(telemetry.accuracy)} m`
                       : 'Sim Active'
-                    : 'Acquiring...'}
+                    : gpsTimedOut
+                      ? 'No GPS fix in 20s. Check GPS/move outdoors.'
+                      : 'Acquiring...'}
                 </Text>
               </View>
 
@@ -566,31 +630,23 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
               <Text style={styles.cardEyebrow}>SHIFT SETUP</Text>
               <Text style={styles.sectionTitle}>Initiate Route Run</Text>
 
-              <Text style={styles.fieldLabel}>Select Vehicle</Text>
-              <TouchableOpacity
-                style={styles.selectorBtn}
-                onPress={() => setPickerModal('bus')}
-              >
+              <Text style={styles.fieldLabel}>Assigned Vehicle</Text>
+              <View style={styles.selectorBtn}>
                 <Text style={styles.selectorText}>
-                  {currentBus
-                    ? `${currentBus.bus_number} (${currentBus.plate_number}) - ${currentBus.capacity} seats`
-                    : 'No buses available'}
+                  {assignment?.bus
+                    ? `${assignment.bus.bus_number} (${assignment.bus.plate_number})`
+                    : 'No bus assigned. Contact admin.'}
                 </Text>
-                <Text style={styles.chevron}>▼</Text>
-              </TouchableOpacity>
+              </View>
 
-              <Text style={styles.fieldLabel}>Select Route Corridor</Text>
-              <TouchableOpacity
-                style={styles.selectorBtn}
-                onPress={() => setPickerModal('route')}
-              >
+              <Text style={styles.fieldLabel}>Assigned Route Corridor</Text>
+              <View style={styles.selectorBtn}>
                 <Text style={styles.selectorText}>
-                  {currentRoute
-                    ? `${currentRoute.route_name} (${currentRoute.start_point} → ${currentRoute.end_point})`
-                    : 'No routes available'}
+                  {assignment?.route
+                    ? `${assignment.route.route_name} (${assignment.route.start_point} → ${assignment.route.end_point})`
+                    : 'No bus assigned. Contact admin.'}
                 </Text>
-                <Text style={styles.chevron}>▼</Text>
-              </TouchableOpacity>
+              </View>
 
               <View style={styles.simBox}>
                 <Text style={styles.fieldLabel}>GPS Telemetry Source</Text>
@@ -637,9 +693,15 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
             </View>
 
             <TouchableOpacity
-              style={[styles.startTripBtn, isSubmitting && styles.btnDisabled]}
+              style={[
+                styles.startTripBtn,
+                (isSubmitting || !assignment?.bus?.id || !assignment?.route?.id) &&
+                  styles.btnDisabled,
+              ]}
               onPress={handleStartTrip}
-              disabled={isSubmitting}
+              disabled={
+                isSubmitting || !assignment?.bus?.id || !assignment?.route?.id
+              }
             >
               {isSubmitting ? (
                 <ActivityIndicator color="#ffffff" />
@@ -650,63 +712,6 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
           </>
         )}
       </ScrollView>
-
-      {/* Bus / Route Picker Modal */}
-      <Modal
-        visible={pickerModal !== null}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setPickerModal(null)}
-      >
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalSheet}>
-            <Text style={styles.modalTitle}>
-              {pickerModal === 'bus' ? 'Select Vehicle' : 'Select Route'}
-            </Text>
-            <FlatList
-              data={
-                pickerModal === 'bus'
-                  ? assignedBusId && profile?.role === 'driver'
-                    ? buses.filter((b) => b.id === assignedBusId)
-                    : buses
-                  : routes
-              }
-              keyExtractor={(item) => String(item.id)}
-              renderItem={({ item }) => {
-                const isSelected =
-                  pickerModal === 'bus'
-                    ? item.id === selectedBusId
-                    : item.id === selectedRouteId;
-                return (
-                  <TouchableOpacity
-                    style={[
-                      styles.modalItem,
-                      isSelected && styles.modalItemSelected,
-                    ]}
-                    onPress={() => {
-                      if (pickerModal === 'bus') setSelectedBusId(item.id);
-                      else setSelectedRouteId(item.id);
-                      setPickerModal(null);
-                    }}
-                  >
-                    <Text style={styles.modalItemText}>
-                      {pickerModal === 'bus'
-                        ? `${item.bus_number} (${item.plate_number}) - ${item.capacity} seats`
-                        : `${item.route_name} (${item.start_point} → ${item.end_point})`}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              }}
-            />
-            <TouchableOpacity
-              style={styles.modalCloseBtn}
-              onPress={() => setPickerModal(null)}
-            >
-              <Text style={styles.modalCloseText}>Cancel</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
     </View>
   );
 }
