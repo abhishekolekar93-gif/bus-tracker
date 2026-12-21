@@ -22,6 +22,7 @@ import {
 export default function DriversPage() {
   const [drivers, setDrivers] = useState([]);
   const [buses, setBuses] = useState([]);
+  const [routes, setRoutes] = useState([]);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -31,11 +32,14 @@ export default function DriversPage() {
   const [toast, setToast] = useState(null);
 
   const [formData, setFormData] = useState({
+    driver_code: '',
     email: '',
     password: '',
     full_name: '',
     phone_number: '',
     license_number: '',
+    bus_id: '',
+    route_id: '',
   });
 
   const showToast = (type, text) => {
@@ -46,31 +50,17 @@ export default function DriversPage() {
   const loadDrivers = useCallback(async () => {
     try {
       setLoading(true);
-      const [drvRes, busRes] = await Promise.all([
-        supabase
-          .from('drivers')
-          .select(`
-            id,
-            license_number,
-            is_available,
-            created_at,
-            profile:profiles(
-              id,
-              email,
-              full_name,
-              phone_number,
-              role
-            )
-          `)
-          .order('created_at', { ascending: false }),
+      const [drvRes, busRes, routeRes] = await Promise.all([
+        api.get('/auth/drivers'),
         api.get('/buses').catch(() => ({ data: { data: [] } })),
+        api.get('/routes').catch(() => ({ data: { data: [] } })),
       ]);
 
-      if (drvRes.error) throw drvRes.error;
-      setDrivers(drvRes.data || []);
+      setDrivers(drvRes.data?.data || []);
       setBuses(busRes.data?.data || []);
+      setRoutes(routeRes.data?.data || []);
     } catch (err) {
-      showToast('error', err.message || 'Failed to fetch drivers.');
+      showToast('error', err.response?.data?.message || err.message || 'Failed to fetch drivers.');
     } finally {
       setLoading(false);
     }
@@ -93,7 +83,16 @@ export default function DriversPage() {
       await api.post('/auth/register-driver', formData);
       showToast('success', `${formData.full_name} registered successfully.`);
       setIsModalOpen(false);
-      setFormData({ email: '', password: '', full_name: '', phone_number: '', license_number: '' });
+      setFormData({
+        driver_code: '',
+        email: '',
+        password: '',
+        full_name: '',
+        phone_number: '',
+        license_number: '',
+        bus_id: '',
+        route_id: '',
+      });
       await loadDrivers();
     } catch (err) {
       showToast('error', err.response?.data?.message || err.message || 'Failed to register driver.');
@@ -103,6 +102,9 @@ export default function DriversPage() {
   };
 
   const getDriverAssignment = (driver) => {
+    if (driver.assignment) return driver.assignment;
+    const byId = buses.find((b) => b.assigned_driver_id === driver.id);
+    if (byId) return byId;
     const fullName = driver.profile?.full_name;
     if (!fullName) return null;
     return buses.find((b) => b.assigned_driver === fullName) || null;
@@ -113,6 +115,7 @@ export default function DriversPage() {
     const matchesSearch =
       d.profile?.full_name?.toLowerCase().includes(q) ||
       d.profile?.email?.toLowerCase().includes(q) ||
+      d.driver_code?.toLowerCase().includes(q) ||
       d.license_number?.toLowerCase().includes(q);
 
     if (!matchesSearch) return false;
@@ -275,7 +278,7 @@ export default function DriversPage() {
                               {d.profile?.full_name || 'Driver'}
                             </div>
                             <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
-                              License: {d.license_number}
+                              {d.driver_code ? `ID: ${d.driver_code} • ` : ''}License: {d.license_number}
                             </div>
                           </div>
                         </div>
@@ -345,16 +348,29 @@ export default function DriversPage() {
         >
           <form onSubmit={handleRegisterDriver}>
             <div className="modal-body">
-              <div className="form-group">
-                <label className="form-label">Full Name</label>
-                <input
-                  type="text"
-                  required
-                  className="form-control"
-                  placeholder="e.g. Rajesh Kumar"
-                  value={formData.full_name}
-                  onChange={(e) => setFormData({ ...formData, full_name: e.target.value })}
-                />
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
+                <div className="form-group">
+                  <label className="form-label">Driver Name</label>
+                  <input
+                    type="text"
+                    required
+                    className="form-control"
+                    placeholder="e.g. Rajesh Kumar"
+                    value={formData.full_name}
+                    onChange={(e) => setFormData({ ...formData, full_name: e.target.value })}
+                  />
+                </div>
+                <div className="form-group">
+                  <label className="form-label">Unique Driver ID</label>
+                  <input
+                    type="text"
+                    required
+                    className="form-control"
+                    placeholder="e.g. DRV-01"
+                    value={formData.driver_code}
+                    onChange={(e) => setFormData({ ...formData, driver_code: e.target.value })}
+                  />
+                </div>
               </div>
 
               <div className="form-group">
@@ -370,7 +386,7 @@ export default function DriversPage() {
               </div>
 
               <div className="form-group">
-                <label className="form-label">Temporary Password</label>
+                <label className="form-label">Password</label>
                 <input
                   type="password"
                   required
@@ -384,7 +400,7 @@ export default function DriversPage() {
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                 <div className="form-group">
-                  <label className="form-label">Phone Number</label>
+                  <label className="form-label">Mobile Number</label>
                   <input
                     type="tel"
                     className="form-control"
@@ -403,6 +419,48 @@ export default function DriversPage() {
                     value={formData.license_number}
                     onChange={(e) => setFormData({ ...formData, license_number: e.target.value })}
                   />
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
+                <div className="form-group">
+                  <label className="form-label">Assigned Bus (Optional)</label>
+                  <select
+                    className="form-control"
+                    value={formData.bus_id}
+                    onChange={(e) => {
+                      const busId = e.target.value;
+                      const matchedBus = buses.find((b) => b.id === busId);
+                      setFormData({
+                        ...formData,
+                        bus_id: busId,
+                        route_id: matchedBus?.route_id || formData.route_id || routes[0]?.id || '',
+                      });
+                    }}
+                  >
+                    <option value="">Unassigned (Assign later)</option>
+                    {buses.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.bus_number} ({b.plate_number})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="form-group">
+                  <label className="form-label">Assigned Route</label>
+                  <select
+                    className="form-control"
+                    disabled={!formData.bus_id}
+                    value={formData.route_id}
+                    onChange={(e) => setFormData({ ...formData, route_id: e.target.value })}
+                  >
+                    <option value="">Select Route</option>
+                    {routes.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.route_name}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
             </div>

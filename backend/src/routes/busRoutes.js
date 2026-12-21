@@ -51,6 +51,7 @@ router.get('/', authenticateUser, async (req, res) => {
         status: bus.status,
         created_at: bus.created_at,
         assigned_driver: activeAssignment?.driver?.profile?.full_name || null,
+        assigned_driver_id: activeAssignment?.driver?.id || null,
         driver_phone: activeAssignment?.driver?.profile?.phone_number || null,
         route_name: activeAssignment?.route?.route_name || null,
         route_id: activeAssignment?.route?.id || null,

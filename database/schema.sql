@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS public.buses (
 CREATE TABLE IF NOT EXISTS public.drivers (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     profile_id UUID UNIQUE NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+    driver_code TEXT UNIQUE,
     license_number TEXT NOT NULL,
     is_available BOOLEAN NOT NULL DEFAULT true,
     created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
@@ -136,6 +137,11 @@ CREATE TABLE IF NOT EXISTS public.trips (
     end_time TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_trips_one_active_per_bus
+    ON public.trips (bus_id) WHERE status = 'in_progress';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_trips_one_active_per_driver
+    ON public.trips (driver_id) WHERE status = 'in_progress';
 
 -- 10. BUS LIVE LOCATIONS TABLE
 -- Fast-lookup table holding exactly 1 current location row per bus.

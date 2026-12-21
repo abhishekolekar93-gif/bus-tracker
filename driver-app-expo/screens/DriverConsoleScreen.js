@@ -20,6 +20,7 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
   const [routes, setRoutes] = useState([]);
   const [selectedBusId, setSelectedBusId] = useState('');
   const [selectedRouteId, setSelectedRouteId] = useState('');
+  const [assignedBusId, setAssignedBusId] = useState('');
   const [activeTrip, setActiveTrip] = useState(null);
   const [loadingData, setLoadingData] = useState(true);
   const [loadError, setLoadError] = useState('');
@@ -92,6 +93,7 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
 
       setBuses(busList);
       setRoutes(routeList);
+      setAssignedBusId(assignment?.bus?.id || '');
 
       const preferredBusId =
         existing?.bus?.id || assignment?.bus?.id || busList[0]?.id || '';
@@ -662,7 +664,13 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
               {pickerModal === 'bus' ? 'Select Vehicle' : 'Select Route'}
             </Text>
             <FlatList
-              data={pickerModal === 'bus' ? buses : routes}
+              data={
+                pickerModal === 'bus'
+                  ? assignedBusId && profile?.role === 'driver'
+                    ? buses.filter((b) => b.id === assignedBusId)
+                    : buses
+                  : routes
+              }
               keyExtractor={(item) => String(item.id)}
               renderItem={({ item }) => {
                 const isSelected =

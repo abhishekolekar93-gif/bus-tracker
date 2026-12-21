@@ -222,7 +222,15 @@ router.post('/start', authenticateUser, requireRole(['driver']), async (req, res
         .single());
     }
 
-    if (tripErr) throw tripErr;
+    if (tripErr) {
+      if (tripErr.code === '23505') {
+        return res.status(409).json({
+          success: false,
+          message: 'An active trip is already in progress for this bus or driver.',
+        });
+      }
+      throw tripErr;
+    }
 
     // 4. Mark bus status as active
     await supabaseAdmin
