@@ -17,7 +17,15 @@ const GEOFENCE_RADIUS_KM = parseFloat(process.env.GEOFENCE_RADIUS_KM || '60.0');
  */
 router.post('/update', authenticateUser, requireRole(['driver']), async (req, res) => {
   try {
-    const { trip_id, bus_id, latitude, longitude, speed = 0.0, heading = 0.0 } = req.body;
+    const {
+      trip_id,
+      bus_id,
+      latitude,
+      longitude,
+      speed = 0.0,
+      heading = 0.0,
+      recorded_at,
+    } = req.body;
 
     if (!trip_id || !bus_id || latitude === undefined || longitude === undefined) {
       return res.status(400).json({
@@ -26,13 +34,55 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
       });
     }
 
-    // 1. Verify trip is currently in progress
-    const { data: trip, error: tripError } = await supabaseAdmin
-      .from('trips')
-      .select('id, status, route_id, start_time')
-      .eq('id', trip_id)
-      .eq('status', 'in_progress')
-      .single();
+    const lat = Number(latitude);
+    const lng = Number(longitude);
+    const spd = Number.isFinite(Number(speed)) && Number(speed) >= 0 ? Number(speed) : 0;
+    const hdg = Number.isFinite(Number(heading)) && Number(heading) >= 0 ? Number(heading) % 360 : 0;
+
+    if (
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      lat < -90 ||
+      lat > 90 ||
+      lng < -180 ||
+      lng > 180
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid GPS coordinates: latitude (-90..90) and longitude (-180..180) must be finite numbers.',
+      });
+    }
+
+    const parsedRecordedAt = recorded_at ? new Date(recorded_at) : new Date();
+    const timestamp = Number.isNaN(parsedRecordedAt.getTime())
+      ? new Date().toISOString()
+      : parsedRecordedAt.toISOString();
+
+    // 1. Verify driver identity & active trip ownership in parallel
+    const [{ data: driver }, tripQuery] = await Promise.all([
+      supabaseAdmin
+        .from('drivers')
+        .select('id')
+        .eq('profile_id', req.user.id)
+        .maybeSingle(),
+      supabaseAdmin
+        .from('trips')
+        .select('id, bus_id, driver_id, status, route_id, start_time, current_stop_order, last_stop_id')
+        .eq('id', trip_id)
+        .eq('status', 'in_progress')
+        .single(),
+    ]);
+
+    let trip = tripQuery.data;
+    let tripError = tripQuery.error;
+    if (tripError && tripError.code === '42703') {
+      ({ data: trip, error: tripError } = await supabaseAdmin
+        .from('trips')
+        .select('id, bus_id, driver_id, status, route_id, start_time')
+        .eq('id', trip_id)
+        .eq('status', 'in_progress')
+        .single());
+    }
 
     if (tripError || !trip) {
       return res.status(400).json({
@@ -41,21 +91,51 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
       });
     }
 
-    const lat = parseFloat(latitude);
-    const lng = parseFloat(longitude);
-    const spd = parseFloat(speed || 0);
-    const hdg = parseFloat(heading || 0);
-    const timestamp = new Date().toISOString();
+    if (!driver || trip.driver_id !== driver.id) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: You can only stream location for your own active trip.',
+      });
+    }
 
-    // 2. If admin reassigned this bus AFTER the trip started, use the new route; otherwise use trip.route_id
-    const { data: activeAssignment } = await supabaseAdmin
-      .from('bus_assignments')
-      .select('route_id, assigned_at')
-      .eq('bus_id', bus_id)
-      .eq('is_active', true)
-      .order('assigned_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    if (trip.bus_id !== bus_id) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: bus_id does not match the active trip.',
+      });
+    }
+
+    // 2. Fetch latest assignment and current bus_locations timestamp in parallel
+    const [{ data: activeAssignment }, { data: existingLiveLoc }] = await Promise.all([
+      supabaseAdmin
+        .from('bus_assignments')
+        .select('route_id, assigned_at')
+        .eq('bus_id', bus_id)
+        .eq('is_active', true)
+        .order('assigned_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+      supabaseAdmin
+        .from('bus_locations')
+        .select('updated_at')
+        .eq('bus_id', bus_id)
+        .maybeSingle(),
+    ]);
+
+    // Reject out-of-order pings older than what is already saved
+    if (
+      existingLiveLoc?.updated_at &&
+      new Date(timestamp).getTime() < new Date(existingLiveLoc.updated_at).getTime()
+    ) {
+      return res.json({
+        success: true,
+        shared: true,
+        stale_ping_ignored: true,
+        current_stop_order: trip.current_stop_order ?? 0,
+        last_stop_id: trip.last_stop_id ?? null,
+        message: 'Ignored out-of-order older GPS ping.',
+      });
+    }
 
     const adminReassignedAfterTripStart =
       activeAssignment?.assigned_at &&
@@ -73,9 +153,10 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
       .eq('route_id', effectiveRouteId)
       .order('stop_order', { ascending: true });
 
-    const distanceKm = distanceFromRouteKm(lat, lng, stops || []);
-    const stopGeofence = evaluateStopGeofences(lat, lng, stops || []);
-    const hasStops = (stops || []).length > 0;
+    const orderedStops = stops || [];
+    const distanceKm = distanceFromRouteKm(lat, lng, orderedStops);
+    const stopGeofence = evaluateStopGeofences(lat, lng, orderedStops);
+    const hasStops = orderedStops.length > 0;
     const isInsideGeofence = !hasStops || distanceKm <= GEOFENCE_RADIUS_KM;
 
     if (!isInsideGeofence) {
@@ -93,40 +174,70 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
         distance_km: Number(distanceKm.toFixed(2)),
         max_radius_km: GEOFENCE_RADIUS_KM,
         route_id: effectiveRouteId,
+        current_stop_order: trip.current_stop_order ?? 0,
+        last_stop_id: trip.last_stop_id ?? null,
         message: `Outside ${GEOFENCE_RADIUS_KM} km geofence (${distanceKm.toFixed(2)} km). Location sharing automatically turned off.`,
       });
     }
 
-    // 4. Upsert into bus_locations (1 row per bus, live coordinate)
-    const { error: liveError } = await supabaseAdmin
-      .from('bus_locations')
-      .upsert(
-        {
-          bus_id,
+    // 3b. Monotonic forward-only stop progression when entering a stop's 150m geofence
+    let currentStopOrder = Number(trip.current_stop_order || 0);
+    let lastStopId = trip.last_stop_id || null;
+
+    if (
+      stopGeofence.arrived_stop &&
+      Number(stopGeofence.arrived_stop.stop_order) > currentStopOrder
+    ) {
+      currentStopOrder = Number(stopGeofence.arrived_stop.stop_order);
+      lastStopId = stopGeofence.arrived_stop.stop_id;
+      const { error: progressErr } = await supabaseAdmin
+        .from('trips')
+        .update({
+          current_stop_order: currentStopOrder,
+          last_stop_id: lastStopId,
+        })
+        .eq('id', trip.id);
+      if (progressErr && progressErr.code !== '42703') {
+        console.error('Failed to update trip stop progress:', progressErr.message);
+      }
+    }
+
+    const nextStop =
+      orderedStops.find((s) => Number(s.stop_order) > currentStopOrder) || null;
+
+    // 4. Upsert into bus_locations and append to location_history in parallel
+    const [{ error: liveError }, { error: historyError }] = await Promise.all([
+      supabaseAdmin
+        .from('bus_locations')
+        .upsert(
+          {
+            bus_id,
+            trip_id,
+            latitude: lat,
+            longitude: lng,
+            speed: spd,
+            heading: hdg,
+            updated_at: timestamp,
+          },
+          { onConflict: 'bus_id' }
+        ),
+      supabaseAdmin
+        .from('location_history')
+        .insert([{
           trip_id,
+          bus_id,
           latitude: lat,
           longitude: lng,
           speed: spd,
           heading: hdg,
-          updated_at: timestamp,
-        },
-        { onConflict: 'bus_id' }
-      );
+          recorded_at: timestamp,
+        }]),
+    ]);
 
     if (liveError) throw liveError;
-
-    // 5. Append to historical audit trail
-    await supabaseAdmin
-      .from('location_history')
-      .insert([{
-        trip_id,
-        bus_id,
-        latitude: lat,
-        longitude: lng,
-        speed: spd,
-        heading: hdg,
-        recorded_at: timestamp,
-      }]);
+    if (historyError) {
+      console.error('Location history insert error:', historyError.message);
+    }
 
     return res.json({
       success: true,
@@ -136,6 +247,15 @@ router.post('/update', authenticateUser, requireRole(['driver']), async (req, re
       distance_km: Number(distanceKm.toFixed(2)),
       max_radius_km: GEOFENCE_RADIUS_KM,
       route_id: effectiveRouteId,
+      current_stop_order: currentStopOrder,
+      last_stop_id: lastStopId,
+      next_stop: nextStop
+        ? {
+            id: nextStop.id,
+            stop_name: nextStop.stop_name,
+            stop_order: nextStop.stop_order,
+          }
+        : null,
       stop_geofence: stopGeofence,
       message: 'Location updated successfully.',
       data: {

@@ -50,11 +50,7 @@ BEGIN
         NEW.email,
         COALESCE(NEW.raw_user_meta_data->>'full_name', 'New User'),
         NEW.raw_user_meta_data->>'phone_number',
-        CASE 
-            WHEN NEW.raw_user_meta_data->>'role' = 'admin' THEN 'admin'::public.user_role
-            WHEN NEW.raw_user_meta_data->>'role' = 'driver' THEN 'driver'::public.user_role
-            ELSE 'student'::public.user_role
-        END
+        'student'::public.user_role
     )
     ON CONFLICT (id) DO NOTHING;
     RETURN NEW;
@@ -134,6 +130,8 @@ CREATE TABLE IF NOT EXISTS public.trips (
     driver_id UUID NOT NULL REFERENCES public.drivers(id) ON DELETE CASCADE,
     route_id UUID NOT NULL REFERENCES public.routes(id) ON DELETE CASCADE,
     status trip_status NOT NULL DEFAULT 'scheduled',
+    current_stop_order INTEGER NOT NULL DEFAULT 0,
+    last_stop_id UUID REFERENCES public.bus_stops(id) ON DELETE SET NULL,
     start_time TIMESTAMPTZ,
     end_time TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
@@ -275,7 +273,21 @@ CREATE POLICY "Drivers and Admins can update bus locations"
 ON public.bus_locations FOR ALL TO authenticated
 USING (
     public.get_auth_role() = 'admin' OR
-    public.get_auth_role() = 'driver'
+    bus_id IN (
+        SELECT t.bus_id
+        FROM public.trips t
+        JOIN public.drivers d ON d.id = t.driver_id
+        WHERE d.profile_id = auth.uid() AND t.status = 'in_progress'
+    )
+)
+WITH CHECK (
+    public.get_auth_role() = 'admin' OR
+    bus_id IN (
+        SELECT t.bus_id
+        FROM public.trips t
+        JOIN public.drivers d ON d.id = t.driver_id
+        WHERE d.profile_id = auth.uid() AND t.status = 'in_progress'
+    )
 );
 
 -- Location History: Viewable by all; Insertable by Drivers & Admins.
@@ -288,7 +300,12 @@ CREATE POLICY "Drivers and Admins can insert location history"
 ON public.location_history FOR INSERT TO authenticated
 WITH CHECK (
     public.get_auth_role() = 'admin' OR
-    public.get_auth_role() = 'driver'
+    bus_id IN (
+        SELECT t.bus_id
+        FROM public.trips t
+        JOIN public.drivers d ON d.id = t.driver_id
+        WHERE d.profile_id = auth.uid() AND t.status = 'in_progress'
+    )
 );
 
 -- =====================================================================

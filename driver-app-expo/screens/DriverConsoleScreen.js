@@ -9,9 +9,11 @@ import {
   Alert,
   Modal,
   FlatList,
+  AppState,
 } from 'react-native';
 import * as Location from 'expo-location';
 import api, { API_BASE_URL } from '../lib/api';
+import { createSpeedTracker } from '../lib/speed';
 
 export default function DriverConsoleScreen({ profile, driver, onLogout }) {
   const [buses, setBuses] = useState([]);
@@ -26,6 +28,7 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
   const [useSimulation, setUseSimulation] = useState(false);
   const [gpsError, setGpsError] = useState('');
   const [geofenceStatus, setGeofenceStatus] = useState(null);
+  const [currentStopOrder, setCurrentStopOrder] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const [telemetry, setTelemetry] = useState({
@@ -41,10 +44,32 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
   const locationSubRef = useRef(null);
   const simIntervalRef = useRef(null);
   const stepIndexRef = useRef(0);
+  const speedTrackerRef = useRef(createSpeedTracker({ alpha: 0.4 }));
+  const activeTripRef = useRef(null);
+  const routesRef = useRef([]);
+  const useSimulationRef = useRef(false);
+
+  activeTripRef.current = activeTrip;
+  routesRef.current = routes;
+  useSimulationRef.current = useSimulation;
 
   useEffect(() => {
     loadDriverData();
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (
+        nextState === 'active' &&
+        activeTripRef.current &&
+        !useSimulationRef.current
+      ) {
+        startGpsTracking(
+          activeTripRef.current,
+          routesRef.current,
+          false
+        );
+      }
+    });
     return () => {
+      appStateSub?.remove();
       stopGpsTracking();
     };
   }, []);
@@ -53,29 +78,35 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
     try {
       setLoadingData(true);
       setLoadError('');
-      const [busRes, routeRes, activeRes] = await Promise.all([
+      const [busRes, routeRes, myCurrentRes] = await Promise.all([
         api.get('/buses'),
         api.get('/routes'),
-        api.get('/trips/active'),
+        api.get('/trips/my-current').catch(() => ({ data: { data: null } })),
       ]);
 
       const busList = busRes.data?.data || [];
       const routeList = routeRes.data?.data || [];
-      const activeList = activeRes.data?.data || [];
+      const myCurrent = myCurrentRes.data?.data || {};
+      const existing = myCurrent.active_trip || null;
+      const assignment = myCurrent.assignment || null;
 
       setBuses(busList);
       setRoutes(routeList);
 
-      if (busList.length > 0 && !selectedBusId) setSelectedBusId(busList[0].id);
-      if (routeList.length > 0 && !selectedRouteId) setSelectedRouteId(routeList[0].id);
+      const preferredBusId =
+        existing?.bus?.id || assignment?.bus?.id || busList[0]?.id || '';
+      const preferredRouteId =
+        existing?.route?.id || assignment?.route?.id || routeList[0]?.id || '';
 
-      const existing = activeList.find(
-        (t) =>
-          (driver?.id && (t.driver?.id === driver.id || t.driver_id === driver.id))
-      );
+      if (preferredBusId) setSelectedBusId(preferredBusId);
+      if (preferredRouteId) setSelectedRouteId(preferredRouteId);
+
       if (existing) {
         setActiveTrip(existing);
+        setCurrentStopOrder(Number(existing.current_stop_order || 0));
         startGpsTracking(existing, routeList, useSimulation);
+      } else {
+        setCurrentStopOrder(0);
       }
     } catch (err) {
       setLoadError(
@@ -94,7 +125,8 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
     lng,
     speed,
     heading,
-    accuracy = null
+    accuracy = null,
+    recordedAt = new Date().toISOString()
   ) => {
     try {
       const res = await api.post('/location/update', {
@@ -104,6 +136,7 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
         longitude: lng,
         speed: speed || 0,
         heading: heading || 0,
+        recorded_at: recordedAt,
       });
 
       const payload = res.data || {};
@@ -115,11 +148,18 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
         message: payload.message || '',
       });
 
+      if (typeof payload.current_stop_order === 'number') {
+        setCurrentStopOrder((prev) =>
+          Math.max(prev, payload.current_stop_order)
+        );
+      }
+
       // If admin reassigned this bus to a different route, sync routes & active trip
+      const currentTrip = activeTripRef.current;
       if (
         payload.route_id &&
-        activeTrip &&
-        payload.route_id !== (activeTrip.route_id || activeTrip.route?.id)
+        currentTrip &&
+        payload.route_id !== (currentTrip.route_id || currentTrip.route?.id)
       ) {
         setActiveTrip((prev) => (prev ? { ...prev, route_id: payload.route_id } : prev));
         api.get('/routes').then((r) => {
@@ -152,6 +192,7 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
       clearInterval(simIntervalRef.current);
       simIntervalRef.current = null;
     }
+    speedTrackerRef.current.reset();
   };
 
   const startGpsTracking = async (
@@ -207,21 +248,24 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
       locationSubRef.current = await Location.watchPositionAsync(
         {
           accuracy: Location.Accuracy.High,
-          timeInterval: 3000,
-          distanceInterval: 5,
+          timeInterval: 4000,
+          distanceInterval: 0,
         },
         (position) => {
-          const { latitude, longitude, speed, heading, accuracy } =
-            position.coords;
-          const kmh = speed && speed > 0 ? speed * 3.6 : 0;
+          const { latitude, longitude, heading, accuracy } = position.coords;
+          const { speedKmh } = speedTrackerRef.current.update(position);
+          const fixTime = new Date(
+            typeof position.timestamp === 'number' ? position.timestamp : Date.now()
+          ).toISOString();
           transmitLocation(
             trip.id,
             targetBusId,
             latitude,
             longitude,
-            kmh,
+            speedKmh,
             heading || 0,
-            accuracy
+            accuracy,
+            fixTime
           );
         }
       );
@@ -247,6 +291,7 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
       if (!newTrip) throw new Error('Failed to create active trip.');
 
       setActiveTrip(newTrip);
+      setCurrentStopOrder(Number(newTrip.current_stop_order || 0));
       await startGpsTracking(newTrip, routes, useSimulation);
     } catch (err) {
       Alert.alert(
@@ -273,6 +318,7 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
               stopGpsTracking();
               await api.post('/trips/end', { trip_id: activeTrip.id });
               setActiveTrip(null);
+              setCurrentStopOrder(0);
               setTelemetry({
                 latitude: null,
                 longitude: null,
@@ -455,34 +501,53 @@ export default function DriverConsoleScreen({ profile, driver, onLogout }) {
                 </Text>
               </View>
 
-              {(currentRoute?.bus_stops || []).map((stop, idx) => (
-                <View
-                  key={stop.id}
-                  style={[styles.stopRow, idx === 0 && styles.stopRowFirst]}
-                >
-                  <View style={styles.stopLeft}>
-                    <View
-                      style={[
-                        styles.stopBadge,
-                        idx === 0 && styles.stopBadgeFirst,
-                      ]}
-                    >
-                      <Text
+              {(currentRoute?.bus_stops || []).map((stop) => {
+                const stopOrder = Number(stop.stop_order);
+                const isPassed = stopOrder <= currentStopOrder;
+                const nextPending = (currentRoute?.bus_stops || []).find(
+                  (s) => Number(s.stop_order) > currentStopOrder
+                );
+                const isNext = nextPending?.id === stop.id;
+
+                return (
+                  <View
+                    key={stop.id}
+                    style={[styles.stopRow, isNext && styles.stopRowFirst]}
+                  >
+                    <View style={styles.stopLeft}>
+                      <View
                         style={[
-                          styles.stopBadgeText,
-                          idx === 0 && styles.stopBadgeTextFirst,
+                          styles.stopBadge,
+                          isNext && styles.stopBadgeFirst,
+                          isPassed && { backgroundColor: 'rgba(16, 185, 129, 0.25)' },
                         ]}
                       >
-                        {stop.stop_order}
+                        <Text
+                          style={[
+                            styles.stopBadgeText,
+                            isNext && styles.stopBadgeTextFirst,
+                            isPassed && { color: '#34d399' },
+                          ]}
+                        >
+                          {isPassed ? '✓' : stop.stop_order}
+                        </Text>
+                      </View>
+                      <Text
+                        style={[
+                          styles.stopName,
+                          isPassed && { color: '#94a3b8' },
+                        ]}
+                      >
+                        {stop.stop_name}
+                        {isNext ? ' (Next)' : ''}
                       </Text>
                     </View>
-                    <Text style={styles.stopName}>{stop.stop_name}</Text>
+                    <Text style={styles.stopEta}>
+                      {isPassed ? 'Passed' : `+${stop.estimated_arrival_minutes}m`}
+                    </Text>
                   </View>
-                  <Text style={styles.stopEta}>
-                    +{stop.estimated_arrival_minutes}m
-                  </Text>
-                </View>
-              ))}
+                );
+              })}
             </View>
 
             <TouchableOpacity

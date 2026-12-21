@@ -33,6 +33,8 @@ export default function StudentHomeScreen({ user, profile, onLogout }) {
   const [roadEtaMap, setRoadEtaMap] = useState({});
   const isFetchingRef = useRef(false);
   const hasDataRef = useRef(false);
+  const hasInitializedSelectionRef = useRef(false);
+  const lastOsrmFetchRef = useRef({ time: 0, lat: null, lng: null, routeId: null });
 
   const routeStorageKey = `student_route_${user?.id || 'default'}`;
   const stopStorageKey = `student_stop_${user?.id || 'default'}`;
@@ -59,7 +61,8 @@ export default function StudentHomeScreen({ user, profile, onLogout }) {
       hasDataRef.current = true;
       setError('');
 
-      if (!selectedRouteId && routeList.length > 0) {
+      if (!hasInitializedSelectionRef.current && routeList.length > 0) {
+        hasInitializedSelectionRef.current = true;
         const savedRouteId = await AsyncStorage.getItem(routeStorageKey);
         const savedStopId = await AsyncStorage.getItem(stopStorageKey);
 
@@ -134,6 +137,10 @@ export default function StudentHomeScreen({ user, profile, onLogout }) {
   const routeBuses = buses.filter((b) => b.route_id === selectedRouteId);
 
   const primaryTrip = routeActiveTrips[0] || null;
+  const currentStopOrder = Number(primaryTrip?.current_stop_order || 0);
+  const nextPendingStop = selectedStops.find(
+    (s) => Number(s.stop_order) > currentStopOrder
+  );
   const primaryBusId = primaryTrip?.bus?.id || routeBuses[0]?.id || null;
   const primaryLiveLoc = primaryTrip
     ? liveLocations.find((l) => l.bus_id === primaryTrip.bus?.id)
@@ -146,11 +153,34 @@ export default function StudentHomeScreen({ user, profile, onLogout }) {
         setRoadEtaMap({});
         return;
       }
+
+      const now = Date.now();
+      const last = lastOsrmFetchRef.current;
+      const movedFar =
+        last.lat === null ||
+        Math.abs(Number(primaryLiveLoc.latitude) - last.lat) > 0.0015 ||
+        Math.abs(Number(primaryLiveLoc.longitude) - last.lng) > 0.0015;
+      const routeChanged = last.routeId !== selectedRouteId;
+      const stale = now - last.time > 30000;
+
+      if (!routeChanged && !movedFar && !stale) {
+        return;
+      }
+
+      lastOsrmFetchRef.current = {
+        time: now,
+        lat: Number(primaryLiveLoc.latitude),
+        lng: Number(primaryLiveLoc.longitude),
+        routeId: selectedRouteId,
+      };
+
       const entries = await Promise.all(
-        selectedStops.map(async (stop) => {
-          const eta = await fetchRoadEta(primaryLiveLoc, stop);
-          return [stop.id, eta];
-        })
+        selectedStops
+          .filter((s) => !primaryTrip || Number(s.stop_order) > currentStopOrder)
+          .map(async (stop) => {
+            const eta = await fetchRoadEta(primaryLiveLoc, stop);
+            return [stop.id, eta];
+          })
       );
       if (!cancelled) {
         setRoadEtaMap(Object.fromEntries(entries));
@@ -164,6 +194,7 @@ export default function StudentHomeScreen({ user, profile, onLogout }) {
     primaryLiveLoc?.latitude,
     primaryLiveLoc?.longitude,
     selectedRouteId,
+    currentStopOrder,
   ]);
 
   const selectedStopEta =
@@ -352,15 +383,25 @@ export default function StudentHomeScreen({ user, profile, onLogout }) {
               ) : (
                 selectedStops.map((stop) => {
                   const isMyStop = stop.id === selectedStop?.id;
-                  const eta = primaryLiveLoc
-                    ? roadEtaMap[stop.id] ||
-                      calculateEtaMinutes(primaryLiveLoc, stop)
-                    : null;
+                  const isPassed =
+                    Boolean(primaryTrip) &&
+                    Number(stop.stop_order) <= currentStopOrder;
+                  const isNext =
+                    Boolean(primaryTrip) && nextPendingStop?.id === stop.id;
+                  const eta =
+                    !isPassed && primaryLiveLoc
+                      ? roadEtaMap[stop.id] ||
+                        calculateEtaMinutes(primaryLiveLoc, stop)
+                      : null;
 
                   return (
                     <TouchableOpacity
                       key={stop.id}
-                      style={[styles.stopRow, isMyStop && styles.stopRowSelected]}
+                      style={[
+                        styles.stopRow,
+                        isMyStop && styles.stopRowSelected,
+                        isPassed && { opacity: 0.65 },
+                      ]}
                       onPress={() => handleSelectStop(stop)}
                     >
                       <View style={styles.stopLeft}>
@@ -368,19 +409,23 @@ export default function StudentHomeScreen({ user, profile, onLogout }) {
                           style={[
                             styles.stopOrderBadge,
                             isMyStop && styles.stopOrderBadgeSelected,
+                            isPassed && { backgroundColor: '#10b981' },
                           ]}
                         >
                           <Text
                             style={[
                               styles.stopOrderText,
-                              isMyStop && styles.stopOrderTextSelected,
+                              (isMyStop || isPassed) && styles.stopOrderTextSelected,
                             ]}
                           >
-                            {stop.stop_order}
+                            {isPassed ? '✓' : stop.stop_order}
                           </Text>
                         </View>
                         <View>
-                          <Text style={styles.stopName}>{stop.stop_name}</Text>
+                          <Text style={styles.stopName}>
+                            {stop.stop_name}
+                            {isNext ? ' (Next)' : ''}
+                          </Text>
                           {isMyStop ? (
                             <Text style={styles.myStopTag}>
                               ★ Your Boarding Stop
@@ -393,12 +438,15 @@ export default function StudentHomeScreen({ user, profile, onLogout }) {
                         <Text
                           style={[
                             styles.stopEta,
+                            isPassed && { color: '#10b981', fontWeight: '700' },
                             eta && { color: '#34d399', fontWeight: '800' },
                           ]}
                         >
-                          {eta
-                            ? eta.label
-                            : `+${stop.estimated_arrival_minutes}m`}
+                          {isPassed
+                            ? 'Passed'
+                            : eta
+                              ? eta.label
+                              : `+${stop.estimated_arrival_minutes}m`}
                         </Text>
                         {eta ? (
                           <Text style={styles.stopDist}>

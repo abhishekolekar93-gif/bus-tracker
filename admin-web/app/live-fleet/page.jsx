@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import dynamic from 'next/dynamic';
 import { supabase } from '../../lib/supabase';
 import api from '../../lib/api';
@@ -62,6 +62,7 @@ export default function LiveFleetPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [, setTick] = useState(0);
+  const hasSelectedInitialRef = useRef(false);
 
   const loadInitialFleet = useCallback(async () => {
     try {
@@ -84,16 +85,20 @@ export default function LiveFleetPage() {
       setRoutes(routeList);
       setActiveTrips(tripList);
 
-      if (locList.length > 0 && !selectedBusId) {
-        setSelectedBusId(locList[0].bus_id);
-        setMapCenter([Number(locList[0].latitude), Number(locList[0].longitude)]);
-        setFocusKey((k) => k + 1);
-      } else if (busList.length > 0 && !selectedBusId) {
-        setSelectedBusId(busList[0].id);
-        if (routeList[0]?.bus_stops?.length > 0) {
-          const s = routeList[0].bus_stops[0];
-          setMapCenter([Number(s.latitude), Number(s.longitude)]);
+      if (!hasSelectedInitialRef.current) {
+        if (locList.length > 0) {
+          hasSelectedInitialRef.current = true;
+          setSelectedBusId(locList[0].bus_id);
+          setMapCenter([Number(locList[0].latitude), Number(locList[0].longitude)]);
           setFocusKey((k) => k + 1);
+        } else if (busList.length > 0) {
+          hasSelectedInitialRef.current = true;
+          setSelectedBusId(busList[0].id);
+          if (routeList[0]?.bus_stops?.length > 0) {
+            const s = routeList[0].bus_stops[0];
+            setMapCenter([Number(s.latitude), Number(s.longitude)]);
+            setFocusKey((k) => k + 1);
+          }
         }
       }
     } catch (err) {
@@ -105,7 +110,7 @@ export default function LiveFleetPage() {
     } finally {
       setLoading(false);
     }
-  }, [selectedBusId]);
+  }, []);
 
   useEffect(() => {
     loadInitialFleet();
@@ -138,9 +143,22 @@ export default function LiveFleetPage() {
       .subscribe();
 
     const ticker = setInterval(() => setTick((t) => t + 1), 10000);
+    const fallbackPoll = setInterval(async () => {
+      try {
+        const [locRes, tripsRes] = await Promise.all([
+          api.get('/location/all/live'),
+          api.get('/trips/active'),
+        ]);
+        if (locRes.data?.data) setLiveLocations(locRes.data.data);
+        if (tripsRes.data?.data) setActiveTrips(tripsRes.data.data);
+      } catch {
+        // Keep existing telemetry if fallback poll fails
+      }
+    }, 15000);
 
     return () => {
       clearInterval(ticker);
+      clearInterval(fallbackPoll);
       supabase.removeChannel(channel);
     };
   }, [loadInitialFleet]);

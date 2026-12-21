@@ -11,11 +11,13 @@ const router = Router();
  */
 router.get('/active', authenticateUser, async (req, res) => {
   try {
-    const { data: activeTrips, error } = await supabaseAdmin
+    let { data: activeTrips, error } = await supabaseAdmin
       .from('trips')
       .select(`
         id,
         status,
+        current_stop_order,
+        last_stop_id,
         start_time,
         bus:buses(id, bus_number, plate_number),
         route:routes(id, route_name, start_point, end_point),
@@ -25,6 +27,23 @@ router.get('/active', authenticateUser, async (req, res) => {
         )
       `)
       .eq('status', 'in_progress');
+
+    if (error && error.code === '42703') {
+      ({ data: activeTrips, error } = await supabaseAdmin
+        .from('trips')
+        .select(`
+          id,
+          status,
+          start_time,
+          bus:buses(id, bus_number, plate_number),
+          route:routes(id, route_name, start_point, end_point),
+          driver:drivers(
+            id,
+            profile:profiles(full_name, phone_number)
+          )
+        `)
+        .eq('status', 'in_progress'));
+    }
 
     if (error) throw error;
 
@@ -52,11 +71,13 @@ router.get('/my-current', authenticateUser, requireRole(['driver']), async (req,
     }
 
     // 2. Query for active in_progress trip
-    const { data: currentTrip } = await supabaseAdmin
+    let { data: currentTrip, error: tripErr } = await supabaseAdmin
       .from('trips')
       .select(`
         id,
         status,
+        current_stop_order,
+        last_stop_id,
         start_time,
         bus:buses(id, bus_number, plate_number),
         route:routes(id, route_name, start_point, end_point, bus_stops(*))
@@ -64,6 +85,21 @@ router.get('/my-current', authenticateUser, requireRole(['driver']), async (req,
       .eq('driver_id', driver.id)
       .eq('status', 'in_progress')
       .maybeSingle();
+
+    if (tripErr && tripErr.code === '42703') {
+      ({ data: currentTrip } = await supabaseAdmin
+        .from('trips')
+        .select(`
+          id,
+          status,
+          start_time,
+          bus:buses(id, bus_number, plate_number),
+          route:routes(id, route_name, start_point, end_point, bus_stops(*))
+        `)
+        .eq('driver_id', driver.id)
+        .eq('status', 'in_progress')
+        .maybeSingle());
+    }
 
     // 3. Query assigned bus & route even if no trip is currently in progress
     const { data: assignment } = await supabaseAdmin
@@ -129,18 +165,61 @@ router.post('/start', authenticateUser, requireRole(['driver']), async (req, res
       });
     }
 
-    // 3. Create trip record
-    const { data: newTrip, error: tripErr } = await supabaseAdmin
+    // 2b. Ensure this bus does not already have a live trip by another driver
+    const { data: activeBusTrip } = await supabaseAdmin
       .from('trips')
-      .insert([{
-        bus_id,
-        driver_id: driver.id,
-        route_id,
-        status: 'in_progress',
-        start_time: new Date().toISOString(),
-      }])
+      .select('id')
+      .eq('bus_id', bus_id)
+      .eq('status', 'in_progress')
+      .maybeSingle();
+
+    if (activeBusTrip) {
+      return res.status(409).json({
+        success: false,
+        message: 'This bus already has an active trip in progress.',
+        trip_id: activeBusTrip.id,
+      });
+    }
+
+    // 2c. If bus has an active assignment, verify it belongs to this driver
+    const { data: busAssignment } = await supabaseAdmin
+      .from('bus_assignments')
+      .select('driver_id')
+      .eq('bus_id', bus_id)
+      .eq('is_active', true)
+      .order('assigned_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (busAssignment && busAssignment.driver_id !== driver.id) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: This bus is currently assigned to another driver.',
+      });
+    }
+
+    // 3. Create trip record
+    const baseTrip = {
+      bus_id,
+      driver_id: driver.id,
+      route_id,
+      status: 'in_progress',
+      start_time: new Date().toISOString(),
+    };
+
+    let { data: newTrip, error: tripErr } = await supabaseAdmin
+      .from('trips')
+      .insert([{ ...baseTrip, current_stop_order: 0, last_stop_id: null }])
       .select()
       .single();
+
+    if (tripErr && tripErr.code === '42703') {
+      ({ data: newTrip, error: tripErr } = await supabaseAdmin
+        .from('trips')
+        .insert([baseTrip])
+        .select()
+        .single());
+    }
 
     if (tripErr) throw tripErr;
 
@@ -165,7 +244,7 @@ router.post('/start', authenticateUser, requireRole(['driver']), async (req, res
  * Driver ends an active trip.
  * Sets trip status to 'completed', updates bus status to 'inactive'.
  */
-router.post('/end', authenticateUser, requireRole(['driver']), async (req, res) => {
+router.post('/end', authenticateUser, requireRole(['driver', 'admin']), async (req, res) => {
   try {
     const { trip_id } = req.body;
 
@@ -173,15 +252,30 @@ router.post('/end', authenticateUser, requireRole(['driver']), async (req, res) 
       return res.status(400).json({ success: false, message: 'trip_id is required.' });
     }
 
-    // 1. Fetch trip to get bus_id
+    // 1. Fetch trip to verify ownership and get bus_id
     const { data: trip, error: fetchErr } = await supabaseAdmin
       .from('trips')
-      .select('id, bus_id, status')
+      .select('id, bus_id, driver_id, status')
       .eq('id', trip_id)
       .single();
 
     if (fetchErr || !trip) {
       return res.status(404).json({ success: false, message: 'Trip not found.' });
+    }
+
+    if (req.user.role === 'driver') {
+      const { data: driver } = await supabaseAdmin
+        .from('drivers')
+        .select('id')
+        .eq('profile_id', req.user.id)
+        .maybeSingle();
+
+      if (!driver || trip.driver_id !== driver.id) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden: You can only end your own trip.',
+        });
+      }
     }
 
     if (trip.status !== 'in_progress') {
@@ -201,11 +295,11 @@ router.post('/end', authenticateUser, requireRole(['driver']), async (req, res) 
 
     if (updateErr) throw updateErr;
 
-    // 3. Update bus status to inactive
-    await supabaseAdmin
-      .from('buses')
-      .update({ status: 'inactive' })
-      .eq('id', trip.bus_id);
+    // 3. Update bus status to inactive & clear live marker so no ghost marker remains
+    await Promise.all([
+      supabaseAdmin.from('buses').update({ status: 'inactive' }).eq('id', trip.bus_id),
+      supabaseAdmin.from('bus_locations').delete().eq('bus_id', trip.bus_id),
+    ]);
 
     return res.json({
       success: true,

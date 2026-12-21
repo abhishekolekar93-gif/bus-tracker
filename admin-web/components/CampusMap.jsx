@@ -3,7 +3,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import 'leaflet/dist/leaflet.css';
 
-const DEFAULT_CENTER = [12.9716, 77.5946];
+const DEFAULT_CENTER = [16.4307, 74.5817];
 
 /**
  * Reusable interactive Leaflet map for live fleet tracking, route preview, and stop picking.
